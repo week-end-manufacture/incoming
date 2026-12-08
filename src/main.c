@@ -27,6 +27,8 @@
 #endif
 
 #define INCOMING_VERSION "1.0.7"
+#define INCOMING_VENDOR "Week End Manufacture"
+#define INCOMING_HOMEPAGE "https://github.com/week-end-manufacture/incoming"
 #define MAX_PATH_LEN 4096
 
 typedef enum { KIND_VIDEO, KIND_IMAGE, KIND_ARCHIVE, KIND_OTHER } Kind;
@@ -1545,8 +1547,16 @@ static int write_report(const char *log_dir, const ItemList *list,
     return 0;
 }
 
+static void print_version(void)
+{
+    printf("incoming version %s, built with C\n", INCOMING_VERSION);
+    printf("Made by %s\n", INCOMING_VENDOR);
+    printf("%s\n", INCOMING_HOMEPAGE);
+}
+
 static void print_usage(void)
 {
+    printf("incoming %s - convert images and videos, extract archives\n\n", INCOMING_VERSION);
     puts("Usage: incoming [options]");
     puts("  -i, --src_dir_path PATH  Source directory or file");
     puts("  -o, --dst_dir_path PATH  Destination directory");
@@ -1556,6 +1566,7 @@ static void print_usage(void)
     puts("  -u, --unlink              Delete processed source files");
     puts("  -v, --version             Show version");
     puts("  -h, --help                Show this help");
+    printf("\nMade by %s - %s\n", INCOMING_VENDOR, INCOMING_HOMEPAGE);
 }
 
 int main(int argc, char **argv)
@@ -1579,7 +1590,7 @@ int main(int argc, char **argv)
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
-            printf("incoming version %s, built with C\n", INCOMING_VERSION);
+            print_version();
             return 0;
         }
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {

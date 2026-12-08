@@ -1,4 +1,18 @@
-# incoming
+<p align="center">
+  <img src="images/incoming-icon-256.png" alt="incoming app icon" width="128" height="128">
+</p>
+
+<h1 align="center">incoming</h1>
+
+<p align="center">
+  Convert images and videos, extract archives, and organize files from the command line.
+</p>
+
+<p align="center">
+  <a href="https://github.com/week-end-manufacture/incoming/actions/workflows/build-test.yml"><img src="https://github.com/week-end-manufacture/incoming/actions/workflows/build-test.yml/badge.svg?branch=master" alt="Build and test"></a>
+  <a href="https://github.com/week-end-manufacture/incoming/releases"><img src="https://img.shields.io/github/v/release/week-end-manufacture/incoming?sort=semver" alt="Latest release"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+</p>
 
 `incoming` is a POSIX C program that recursively scans an input directory (or
 a single file), converts images and videos, extracts archives, and copies other
@@ -420,3 +434,16 @@ request.
 - [HandBrake](https://handbrake.fr/)
 - [FFmpeg](https://ffmpeg.org/)
 - [Homebrew](https://brew.sh/)
+
+---
+
+<p align="center">
+  <a href="https://github.com/week-end-manufacture">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="images/wem-logo-dark.png">
+      <img src="images/wem-logo-light.png" alt="Week End Manufacture" width="160">
+    </picture>
+  </a>
+  <br>
+  <sub>Made by <a href="https://github.com/week-end-manufacture">Week End Manufacture</a></sub>
+</p>

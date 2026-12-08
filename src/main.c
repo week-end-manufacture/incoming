@@ -26,7 +26,7 @@
 #include <copyfile.h>
 #endif
 
-#define INCOMING_VERSION "1.0.6"
+#define INCOMING_VERSION "1.0.7"
 #define MAX_PATH_LEN 4096
 
 typedef enum { KIND_VIDEO, KIND_IMAGE, KIND_ARCHIVE, KIND_OTHER } Kind;

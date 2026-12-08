@@ -18,7 +18,7 @@
 a single file), converts images and videos, extracts archives, and copies other
 files to an output directory.
 
-- Version: **1.0.8**
+- Version: **1.0.9**
 - Implementation: C11
 - License: [MIT](./LICENSE)
 - Repository: <https://github.com/week-end-manufacture/incoming>
@@ -230,6 +230,11 @@ The C implementation reads these preset keys:
 | `remove_only_gps_exif_data` | boolean | `false` | Read but not applied by the current implementation |
 | `HandBrake_presets_path` | string | none | HandBrake preset JSON path |
 | `video_process.HandBrake_hw_decoding` | boolean | `true` | On macOS, pass `--enable-hw-decoding videotoolbox` to HandBrakeCLI |
+| `video_process.parallel_encoding.mode` | string | `auto` | `auto`, `fixed` or `off`; see Concurrent Video Encoding |
+| `video_process.parallel_encoding.jobs` | integer | `2` | Videos converted at once in `fixed` mode (1-16) |
+| `video_process.parallel_encoding.encode_engines` | integer | `0` | Hardware encode engines; `0` detects them |
+| `video_process.parallel_encoding.jobs_per_engine` | integer | `3` | Jobs per encode engine in `auto` mode |
+| `video_process.parallel_encoding.max_jobs` | integer | `8` | Upper limit in every mode |
 
 The `output_ext` inside `video_process.ffmpeg` is an ffmpeg-specific setting
 and is not used as the image output extension.
@@ -250,6 +255,42 @@ software decoding automatically.
 The example HandBrake preset uses the VideoToolbox `speed` encoder preset,
 passes AAC audio through unchanged (other audio is encoded with Apple AAC), and
 turns automatic cropping off.
+
+### Concurrent Video Encoding
+
+Several HandBrake jobs can run at once. A single HandBrake job does not keep a
+hardware encoder busy all the time (demuxing, audio, filters and file I/O run
+on the CPU between frames), so more jobs fill those gaps. Measured on an
+Apple M4 Pro (one encode engine) with nine 1080p/4K clips: 2 jobs were 1.3x
+faster than 1, 3 jobs 1.5-1.6x, and 4 jobs no faster than 3. That is why
+`auto` uses 3 jobs per encode engine.
+
+```json
+"video_process":{
+    "parallel_encoding":{
+        "mode":"auto",
+        "jobs":2,
+        "encode_engines":0,
+        "jobs_per_engine":3,
+        "max_jobs":8
+    }
+}
+```
+
+- `off`: one video at a time, exactly as before.
+- `fixed`: `jobs` videos at a time.
+- `auto`: only when the HandBrake preset's `VideoEncoder` is a VideoToolbox
+  encoder (`vt_h264`, `vt_h265`, ...). The number of hardware video encode
+  engines is detected from the chip (Apple M-series base and Pro: 1, Max: 2,
+  Ultra: 4; Intel Macs: 1) or taken from `encode_engines`, then multiplied by
+  `jobs_per_engine`. The result is kept to half the performance cores and one
+  job per 2 GB of memory. A software encoder (x264, x265, SVT-AV1) already
+  uses every CPU core, so `auto` runs one job for it.
+
+Every mode is limited by `max_jobs` and by the number of videos. The chosen
+number and the reason are printed (`Video Process (total: N, jobs: J)`) and
+written to the log (`Video jobs: ...`). `-j N` or `--video_jobs N|auto` on the
+command line overrides the preset for one run.
 
 ### Open the Configuration Directory
 
@@ -275,6 +316,7 @@ incoming [options]
 | `-s`, `--settings` | Open the configuration directory |
 | `-d`, `--dummy` | Create dummy files instead of converting or copying |
 | `-u`, `--unlink` | Delete successfully processed source files |
+| `-j N`, `--video_jobs N` | Convert up to `N` videos at once (`auto` uses the preset rules) |
 | `-v`, `--version` | Print the version |
 | `-h`, `--help` | Print help |
 

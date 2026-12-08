@@ -24,12 +24,14 @@
 #include <sys/wait.h>
 #if defined(__APPLE__)
 #include <copyfile.h>
+#include <sys/sysctl.h>
 #endif
 
-#define INCOMING_VERSION "1.0.8"
+#define INCOMING_VERSION "1.0.9"
 #define INCOMING_VENDOR "Week End Manufacture"
 #define INCOMING_HOMEPAGE "https://github.com/week-end-manufacture/incoming"
 #define MAX_PATH_LEN 4096
+#define MAX_VIDEO_JOBS 16
 
 typedef enum { KIND_VIDEO, KIND_IMAGE, KIND_ARCHIVE, KIND_OTHER } Kind;
 typedef enum { STATE_INCOMING, STATE_OUTGOING, STATE_UNZIPPED, STATE_DELETED, STATE_DUMMY } State;
@@ -73,6 +75,11 @@ typedef struct {
     int remove_gps_exif;
     int use_handbrake;
     int handbrake_hw_decode;
+    char video_parallel_mode[16];
+    int video_jobs;
+    int video_encode_engines;
+    int video_jobs_per_engine;
+    int video_max_jobs;
     int process_hidden;
     int create_log_dst_dir;
 } Config;
@@ -86,6 +93,7 @@ typedef struct {
 static FILE *log_file;
 static volatile sig_atomic_t terminate_requested;
 static volatile sig_atomic_t active_child = -1;
+static volatile sig_atomic_t active_video_children[MAX_VIDEO_JOBS];
 static PathSet reserved_outputs;
 static dev_t excluded_dir_dev;
 static ino_t excluded_dir_ino;
@@ -95,9 +103,13 @@ static void log_message(const char *level, const char *format, ...);
 
 static void handle_termination_signal(int signal_number)
 {
+    size_t index;
     terminate_requested = signal_number;
     if (active_child > 0) {
         kill((pid_t)active_child, SIGTERM);
+    }
+    for (index = 0; index < MAX_VIDEO_JOBS; index++) {
+        if (active_video_children[index] > 0) kill((pid_t)active_video_children[index], SIGTERM);
     }
 }
 
@@ -717,7 +729,7 @@ static int setting_int_in_object(const char *json, const char *object_key,
                            *end == '\r' || *end == '\n')) {
         end++;
     }
-    if (end >= close || (*end != ',' && *end != '}')) return -1;
+    if (end > close || (*end != ',' && *end != '}')) return -1;
 
     *out = (int)parsed;
     return 0;
@@ -798,6 +810,37 @@ static int read_file(const char *path, char **contents)
     return 0;
 }
 
+static void read_parallel_int(const char *preset, const char *key, int minimum,
+                              int maximum, int *value)
+{
+    int parsed = *value;
+    int result = setting_int_in_object(preset, "parallel_encoding", key, &parsed);
+    if (result == 0 && parsed >= minimum && parsed <= maximum) {
+        *value = parsed;
+    } else if (result != 1) {
+        log_message("WARNING", "parallel_encoding.%s must be %d-%d; using %d",
+                    key, minimum, maximum, *value);
+    }
+}
+
+/* video_process.parallel_encoding: how many HandBrake jobs run at once. */
+static void apply_parallel_settings(Config *config, const char *preset)
+{
+    char mode[16];
+    if (setting_string_in_object(preset, "parallel_encoding", "mode", mode, sizeof(mode)) == 0) {
+        if (strcmp(mode, "auto") == 0 || strcmp(mode, "fixed") == 0 || strcmp(mode, "off") == 0) {
+            snprintf(config->video_parallel_mode, sizeof(config->video_parallel_mode), "%s", mode);
+        } else {
+            log_message("WARNING", "parallel_encoding.mode must be auto, fixed or off; using %s",
+                        config->video_parallel_mode);
+        }
+    }
+    read_parallel_int(preset, "jobs", 1, MAX_VIDEO_JOBS, &config->video_jobs);
+    read_parallel_int(preset, "encode_engines", 0, MAX_VIDEO_JOBS, &config->video_encode_engines);
+    read_parallel_int(preset, "jobs_per_engine", 1, MAX_VIDEO_JOBS, &config->video_jobs_per_engine);
+    read_parallel_int(preset, "max_jobs", 1, MAX_VIDEO_JOBS, &config->video_max_jobs);
+}
+
 static int apply_preset_file(Config *config, const char *path)
 {
     char *preset = NULL;
@@ -829,6 +872,7 @@ static int apply_preset_file(Config *config, const char *path)
     setting_string(preset, "output_video_ext", config->output_video_ext, sizeof(config->output_video_ext));
     setting_string(preset, "HandBrake_presets_path", config->handbrake_preset, sizeof(config->handbrake_preset));
     config->handbrake_hw_decode = setting_bool(preset, "HandBrake_hw_decoding", config->handbrake_hw_decode);
+    apply_parallel_settings(config, preset);
     free(preset);
     return 0;
 }
@@ -861,6 +905,11 @@ static int load_config(Config *config)
     config->image_enabled = 1;
     config->video_enabled = 1;
     config->handbrake_hw_decode = 1;
+    snprintf(config->video_parallel_mode, sizeof(config->video_parallel_mode), "auto");
+    config->video_jobs = 2;
+    config->video_encode_engines = 0;
+    config->video_jobs_per_engine = 3;
+    config->video_max_jobs = 8;
     config->process_hidden = 1;
     snprintf(config->image_ext, sizeof(config->image_ext), ".jpg,.jpeg,.png,.bmp,.tiff,.tif");
     snprintf(config->video_ext, sizeof(config->video_ext), ".asf,.avi,.flv,.mkv,.mov,.mp4,.mpeg,.ts,.webm,.wmv,.m4v,.mpg,.mts,.m2ts,.vob,.evo");
@@ -1152,15 +1201,16 @@ static int process_image(Item *item, const Config *config)
     return 0;
 }
 
-static int process_video(Item *item, const Config *config)
+/*
+ * Check the source and preset, create the destination directory and pick the
+ * final and temporary output paths. Returns 1 when video conversion is off.
+ */
+static int prepare_video(Item *item, const Config *config,
+                         char *output_path, char *temporary_path)
 {
-    char output_path[MAX_PATH_LEN];
-    char temporary_path[MAX_PATH_LEN];
     struct stat info;
-    char *argv[10];
-    int result;
 
-    if (!config->video_enabled) return 0;
+    if (!config->video_enabled) return 1;
     if (require_regular_file(item->src_path, "video source", &info) != 0) return -1;
     if (config->use_handbrake) {
         if (config->handbrake_preset[0] == '\0') {
@@ -1175,32 +1225,41 @@ static int process_video(Item *item, const Config *config)
         return -1;
     }
     if (converted_output_path(item->dst_dir, item->name, config->output_video_ext,
-                              output_path, sizeof(output_path)) != 0 ||
-        temporary_output_path(output_path, temporary_path, sizeof(temporary_path)) != 0) {
+                              output_path, MAX_PATH_LEN) != 0 ||
+        temporary_output_path(output_path, temporary_path, MAX_PATH_LEN) != 0) {
         log_message("ERROR", "Output path is too long for '%s'", item->src_path);
         return -1;
     }
-    printf("%s ==> %s via incoming\n", item->name, config->output_video_ext);
-    if (config->use_handbrake) {
-        argv[0] = "HandBrakeCLI"; argv[1] = "-i"; argv[2] = item->src_path;
-        argv[3] = "-o"; argv[4] = temporary_path; argv[5] = "--preset-import-file";
-        argv[6] = (char *)config->handbrake_preset; argv[7] = NULL;
+    return 0;
+}
+
+/* argv must hold at least 10 entries. */
+static void build_handbrake_argv(const Config *config, const char *source,
+                                 const char *temporary_path, char **argv)
+{
+    argv[0] = "HandBrakeCLI"; argv[1] = "-i"; argv[2] = (char *)source;
+    argv[3] = "-o"; argv[4] = (char *)temporary_path; argv[5] = "--preset-import-file";
+    argv[6] = (char *)config->handbrake_preset; argv[7] = NULL;
 #if defined(__APPLE__)
-        /*
-         * HandBrakeCLI resets the preset's VideoHWDecode to software decoding
-         * unless this flag is given, so without it only the encoder runs on the
-         * media engine. Sources VideoToolbox cannot decode fall back to software.
-         */
-        if (config->handbrake_hw_decode) {
-            argv[7] = "--enable-hw-decoding"; argv[8] = "videotoolbox"; argv[9] = NULL;
-        }
-#endif
-        result = run_handbrake_with_progress(argv);
-    } else {
-        argv[0] = "ffmpeg"; argv[1] = "-nostdin"; argv[2] = "-i"; argv[3] = item->src_path;
-        argv[4] = temporary_path; argv[5] = NULL;
-        result = run_process(argv);
+    /*
+     * HandBrakeCLI resets the preset's VideoHWDecode to software decoding
+     * unless this flag is given, so without it only the encoder runs on the
+     * media engine. Sources VideoToolbox cannot decode fall back to software.
+     */
+    if (config->handbrake_hw_decode) {
+        argv[7] = "--enable-hw-decoding"; argv[8] = "videotoolbox"; argv[9] = NULL;
     }
+#else
+    (void)config;
+#endif
+}
+
+/* Move a finished conversion into place, or throw away a failed one. */
+static int finish_video(Item *item, const char *output_path,
+                        const char *temporary_path, int result)
+{
+    struct stat info;
+
     if (result != 0) {
         discard_output(temporary_path);
         log_message("ERROR", "Video conversion failed for '%s'", item->src_path);
@@ -1213,6 +1272,425 @@ static int process_video(Item *item, const Config *config)
     if (commit_output(temporary_path, output_path) != 0) return -1;
     mark_outgoing(item, output_path, info.st_size);
     return 0;
+}
+
+static int process_video(Item *item, const Config *config)
+{
+    char output_path[MAX_PATH_LEN];
+    char temporary_path[MAX_PATH_LEN];
+    char *argv[10];
+    int result = prepare_video(item, config, output_path, temporary_path);
+
+    if (result != 0) return result > 0 ? 0 : -1;
+    printf("%s ==> %s via incoming\n", item->name, config->output_video_ext);
+    if (config->use_handbrake) {
+        build_handbrake_argv(config, item->src_path, temporary_path, argv);
+        result = run_handbrake_with_progress(argv);
+    } else {
+        argv[0] = "ffmpeg"; argv[1] = "-nostdin"; argv[2] = "-i"; argv[3] = item->src_path;
+        argv[4] = temporary_path; argv[5] = NULL;
+        result = run_process(argv);
+    }
+    return finish_video(item, output_path, temporary_path, result);
+}
+
+/* ---- concurrent video encoding ------------------------------------------ */
+
+static void unlink_source_if_requested(Item *item, int unlink_sources);
+
+/*
+ * Hardware video encode engines in this Mac's media engine. Apple silicon:
+ * the base and Pro chips have one, Max chips two and Ultra chips (two Max
+ * dies) four. Intel Macs encode through one Quick Sync or T2 engine. Other
+ * systems have no VideoToolbox encoder, so 0.
+ */
+static int detect_video_encode_engines(char *chip, size_t chip_size)
+{
+#if defined(__APPLE__)
+    char brand[256];
+    size_t length = sizeof(brand);
+
+    if (sysctlbyname("machdep.cpu.brand_string", brand, &length, NULL, 0) != 0) {
+        snprintf(chip, chip_size, "unknown Mac");
+        return 1;
+    }
+    brand[sizeof(brand) - 1] = '\0';
+    snprintf(chip, chip_size, "%s", brand);
+    if (strncmp(brand, "Apple ", 6) == 0) {
+        if (strstr(brand, " Ultra") != NULL) return 4;
+        if (strstr(brand, " Max") != NULL) return 2;
+    }
+    return 1;
+#else
+    snprintf(chip, chip_size, "no VideoToolbox");
+    return 0;
+#endif
+}
+
+/* Performance cores (Apple silicon) or online CPUs. */
+static int count_performance_cores(void)
+{
+    long online;
+#if defined(__APPLE__)
+    int cores = 0;
+    size_t length = sizeof(cores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &cores, &length, NULL, 0) == 0 && cores > 0) {
+        return cores;
+    }
+#endif
+    online = sysconf(_SC_NPROCESSORS_ONLN);
+    return online > 0 ? (int)online : 1;
+}
+
+static long long physical_memory_bytes(void)
+{
+#if defined(__APPLE__)
+    unsigned long long memory = 0;
+    size_t length = sizeof(memory);
+    if (sysctlbyname("hw.memsize", &memory, &length, NULL, 0) == 0) return (long long)memory;
+    return 0;
+#else
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (pages <= 0 || page_size <= 0) return 0;
+    return (long long)pages * page_size;
+#endif
+}
+
+/* The HandBrake preset's VideoEncoder, e.g. "vt_h265". */
+static void read_handbrake_encoder(const Config *config, char *encoder, size_t encoder_size)
+{
+    char *preset = NULL;
+    encoder[0] = '\0';
+    if (config->handbrake_preset[0] == '\0') return;
+    if (read_file(config->handbrake_preset, &preset) != 0) return;
+    if (setting_string(preset, "VideoEncoder", encoder, encoder_size) != 0) encoder[0] = '\0';
+    free(preset);
+}
+
+/*
+ * Decide how many HandBrake jobs run at once and explain why in reason.
+ *   off   - one at a time
+ *   fixed - parallel_encoding.jobs
+ *   auto  - only for a VideoToolbox (vt_*) encoder: encode engines x
+ *           jobs_per_engine, kept to half the performance cores and one job
+ *           per 2 GB of memory. A software encoder already uses every core,
+ *           so auto runs one job for it.
+ * Every mode is limited by max_jobs and by the number of videos.
+ */
+static int decide_video_jobs(const Config *config, size_t video_count,
+                             char *reason, size_t reason_size)
+{
+    int jobs = 1;
+
+    if (strcmp(config->video_parallel_mode, "off") == 0) {
+        snprintf(reason, reason_size, "off");
+    } else if (strcmp(config->video_parallel_mode, "fixed") == 0) {
+        jobs = config->video_jobs;
+        snprintf(reason, reason_size, "fixed %d", config->video_jobs);
+    } else if (!config->use_handbrake) {
+        snprintf(reason, reason_size, "auto: ffmpeg runs one job");
+    } else {
+        char encoder[64];
+        char chip[128];
+        int engines;
+        int cpu_limit;
+        long long memory;
+        int memory_limit;
+
+        read_handbrake_encoder(config, encoder, sizeof(encoder));
+        engines = detect_video_encode_engines(chip, sizeof(chip));
+        if (config->video_encode_engines > 0) engines = config->video_encode_engines;
+        if (strncmp(encoder, "vt_", 3) != 0) {
+            snprintf(reason, reason_size, "auto: encoder '%s' is not VideoToolbox, one job",
+                     encoder[0] == '\0' ? "unknown" : encoder);
+        } else if (engines <= 0) {
+            snprintf(reason, reason_size, "auto: %s, one job", chip);
+        } else {
+            jobs = engines * config->video_jobs_per_engine;
+            cpu_limit = count_performance_cores() / 2;
+            if (cpu_limit < 1) cpu_limit = 1;
+            memory = physical_memory_bytes();
+            memory_limit = memory > 0 ? (int)(memory / (2LL * 1024 * 1024 * 1024)) : jobs;
+            if (memory_limit < 1) memory_limit = 1;
+            if (jobs > cpu_limit) jobs = cpu_limit;
+            if (jobs > memory_limit) jobs = memory_limit;
+            snprintf(reason, reason_size,
+                     "auto: %s, %d encode engine%s x %d per engine, cpu limit %d, memory limit %d",
+                     chip, engines, engines == 1 ? "" : "s", config->video_jobs_per_engine,
+                     cpu_limit, memory_limit);
+        }
+    }
+    if (jobs > config->video_max_jobs) jobs = config->video_max_jobs;
+    if (jobs > MAX_VIDEO_JOBS) jobs = MAX_VIDEO_JOBS;
+    if (video_count > 0 && (size_t)jobs > video_count) jobs = (int)video_count;
+    if (jobs < 1) jobs = 1;
+    return jobs;
+}
+
+/* Bounded copy of a HandBrake status line (snprintf trips -Wrestrict here). */
+static void copy_status(char *destination, size_t destination_size, const char *source)
+{
+    size_t length = strlen(source);
+    if (length >= destination_size) length = destination_size - 1;
+    memcpy(destination, source, length);
+    destination[length] = '\0';
+}
+
+typedef struct {
+    Item *item;
+    pid_t pid;
+    int fd;
+    size_t number;
+    char output_path[MAX_PATH_LEN];
+    char temporary_path[MAX_PATH_LEN];
+    char line[1024];
+    size_t line_length;
+    char last_status[128];
+    double percent;
+    int read_error;
+    struct timespec started_at;
+} VideoJob;
+
+static int start_video_job(VideoJob *job, char *const argv[], size_t slot)
+{
+    int pipe_fds[2];
+    pid_t child;
+
+    if (pipe(pipe_fds) != 0) return -1;
+    child = fork();
+    if (child < 0) {
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        return -1;
+    }
+    if (child == 0) {
+        close(pipe_fds[0]);
+        redirect_stdin_to_null();
+        if (dup2(pipe_fds[1], STDOUT_FILENO) < 0 || dup2(pipe_fds[1], STDERR_FILENO) < 0) _exit(127);
+        close(pipe_fds[1]);
+        execvp(argv[0], argv);
+        dprintf(STDERR_FILENO, "%s: %s\n", argv[0], strerror(errno));
+        _exit(127);
+    }
+    close(pipe_fds[1]);
+    fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC);
+    job->pid = child;
+    job->fd = pipe_fds[0];
+    job->line_length = 0;
+    job->percent = 0.0;
+    job->read_error = 0;
+    snprintf(job->last_status, sizeof(job->last_status), "Starting");
+    active_video_children[slot] = child;
+    if (terminate_requested) kill(child, SIGTERM);
+    return 0;
+}
+
+/* Keep the latest HandBrake status line and its percentage. */
+static void video_job_consume(VideoJob *job, const char *chunk, ssize_t length)
+{
+    ssize_t index;
+    for (index = 0; index < length; index++) {
+        char character = chunk[index];
+        if (character == '\r' || character == '\n') {
+            if (job->line_length > 0) {
+                char *progress;
+                job->line[job->line_length] = '\0';
+                progress = strstr(job->line, "Encoding: task");
+                if (progress != NULL) {
+                    char *comma = strchr(progress, ',');
+                    copy_status(job->last_status, sizeof(job->last_status), progress);
+                    if (comma != NULL) job->percent = strtod(comma + 1, NULL);
+                } else {
+                    copy_status(job->last_status, sizeof(job->last_status), job->line);
+                }
+                job->line_length = 0;
+            }
+        } else if (job->line_length < sizeof(job->line) - 1) {
+            job->line[job->line_length++] = character;
+        }
+    }
+}
+
+static int last_status_width;
+
+static void clear_status_line(void)
+{
+    if (last_status_width > 0) {
+        printf("\r%*s\r", last_status_width, "");
+        last_status_width = 0;
+    }
+}
+
+static void print_pool_status(VideoJob *jobs, int slots, unsigned int tick)
+{
+    char status[512];
+    size_t used = 0;
+    int slot;
+    int written = snprintf(status, sizeof(status), "  ╰─  %c  ", "\\|/-"[tick % 4]);
+
+    if (written > 0) used = (size_t)written;
+    for (slot = 0; slot < slots && used < sizeof(status); slot++) {
+        if (jobs[slot].pid <= 0) continue;
+        written = snprintf(status + used, sizeof(status) - used, " [%zu] %5.1f%%",
+                           jobs[slot].number, jobs[slot].percent);
+        if (written < 0) break;
+        used += (size_t)written;
+    }
+    if (used >= sizeof(status)) used = sizeof(status) - 1;
+    printf("\r%s", status);
+    if ((int)used < last_status_width) printf("%*s", last_status_width - (int)used, "");
+    last_status_width = (int)used;
+    fflush(stdout);
+}
+
+/* Reap a job whose output pipe closed and move its result into place. */
+static int complete_video_job(VideoJob *job, size_t slot, size_t video_count, int unlink_sources)
+{
+    int status = 0;
+    int result;
+    struct timespec completed_at;
+    char completed_timestamp[32];
+    char processing_time[32];
+
+    if (job->line_length > 0) {
+        job->line[job->line_length] = '\0';
+        copy_status(job->last_status, sizeof(job->last_status), job->line);
+    }
+    close(job->fd);
+    while (waitpid(job->pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            status = -1;
+            break;
+        }
+    }
+    active_video_children[slot] = -1;
+    job->pid = -1;
+    result = (status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && !job->read_error) ? 0 : -1;
+    if (result != 0) {
+        log_message("ERROR", "HandBrake process failed: %s", job->last_status);
+    }
+    if (get_monotonic_time(&completed_at) != 0) completed_at = job->started_at;
+    format_current_timestamp(completed_timestamp, sizeof(completed_timestamp));
+    format_elapsed_time(&job->started_at, &completed_at, processing_time, sizeof(processing_time));
+    clear_status_line();
+    printf("[%zu/%zu] %s %s [%s] (processing time: %s)\n", job->number, video_count,
+           result == 0 ? "DONE" : "FAILED", job->item->name, completed_timestamp, processing_time);
+    fflush(stdout);
+    result = finish_video(job->item, job->output_path, job->temporary_path, result);
+    if (job->item->outgoing_completed) {
+        job->item->processing_seconds = elapsed_seconds(&job->started_at, &completed_at);
+    }
+    unlink_source_if_requested(job->item, unlink_sources);
+    return result;
+}
+
+/*
+ * Convert every video in list with up to `jobs` HandBrake processes at once.
+ * Returns the number of failed videos.
+ */
+static size_t run_video_pool(ItemList *list, const Config *config, int jobs,
+                             size_t video_count, int unlink_sources)
+{
+    VideoJob pool[MAX_VIDEO_JOBS];
+    size_t next = 0;
+    size_t started = 0;
+    size_t failures = 0;
+    int active = 0;
+    int slot;
+    unsigned int tick = 0;
+
+    for (slot = 0; slot < MAX_VIDEO_JOBS; slot++) {
+        pool[slot].pid = -1;
+        pool[slot].fd = -1;
+        active_video_children[slot] = -1;
+    }
+    for (;;) {
+        struct pollfd fds[MAX_VIDEO_JOBS];
+        int fd_slots[MAX_VIDEO_JOBS];
+        int fd_count = 0;
+        int poll_result;
+
+        /* Fill free slots. */
+        while (active < jobs && !terminate_requested && next < list->count) {
+            Item *item = &list->items[next++];
+            VideoJob *job = NULL;
+            char *argv[10];
+            int prepared;
+
+            if (item->kind != KIND_VIDEO) continue;
+            for (slot = 0; slot < jobs; slot++) {
+                if (pool[slot].pid <= 0) {
+                    job = &pool[slot];
+                    break;
+                }
+            }
+            if (job == NULL) break;
+            job->item = item;
+            job->number = ++started;
+            prepared = prepare_video(item, config, job->output_path, job->temporary_path);
+            if (prepared != 0) {
+                if (prepared < 0) failures++;
+                continue;
+            }
+            clear_status_line();
+            printf("[%zu/%zu] Encoding: %s ==> %s\n", job->number, video_count,
+                   item->name, config->output_video_ext);
+            fflush(stdout);
+            build_handbrake_argv(config, item->src_path, job->temporary_path, argv);
+            if (get_monotonic_time(&job->started_at) != 0 ||
+                start_video_job(job, argv, (size_t)slot) != 0) {
+                log_message("ERROR", "Unable to start HandBrake for '%s': %s",
+                            item->src_path, strerror(errno));
+                if (finish_video(item, job->output_path, job->temporary_path, -1) != 0) failures++;
+                job->pid = -1;
+                continue;
+            }
+            active++;
+        }
+        if (active == 0) break;
+
+        for (slot = 0; slot < jobs; slot++) {
+            if (pool[slot].pid <= 0) continue;
+            fds[fd_count].fd = pool[slot].fd;
+            fds[fd_count].events = POLLIN;
+            fds[fd_count].revents = 0;
+            fd_slots[fd_count] = slot;
+            fd_count++;
+        }
+        poll_result = poll(fds, (nfds_t)fd_count, 250);
+        if (poll_result < 0 && errno != EINTR) {
+            for (slot = 0; slot < fd_count; slot++) pool[fd_slots[slot]].read_error = 1;
+        }
+        for (slot = 0; slot < fd_count; slot++) {
+            VideoJob *job = &pool[fd_slots[slot]];
+            int finished = 0;
+
+            if (poll_result < 0) {
+                finished = errno != EINTR;
+            } else if (fds[slot].revents & (POLLIN | POLLHUP | POLLERR)) {
+                char chunk[1024];
+                ssize_t bytes_read = read(job->fd, chunk, sizeof(chunk));
+                if (bytes_read > 0) {
+                    video_job_consume(job, chunk, bytes_read);
+                } else if (bytes_read == 0) {
+                    finished = 1;
+                } else if (errno != EINTR && errno != EAGAIN) {
+                    job->read_error = 1;
+                    finished = 1;
+                }
+            }
+            if (finished) {
+                if (complete_video_job(job, (size_t)fd_slots[slot], video_count, unlink_sources) != 0) {
+                    failures++;
+                }
+                active--;
+            }
+        }
+        if (active > 0) print_pool_status(pool, jobs, tick++);
+    }
+    clear_status_line();
+    return failures;
 }
 
 /*
@@ -1564,6 +2042,7 @@ static void print_usage(void)
     puts("  -s, --settings            Open ~/.config/incoming");
     puts("  -d, --dummy               Create dummy files");
     puts("  -u, --unlink              Delete processed source files");
+    puts("  -j, --video_jobs N|auto   Videos converted at once (default: preset)");
     puts("  -v, --version             Show version");
     puts("  -h, --help                Show this help");
     printf("\nMade by %s - %s\n", INCOMING_VENDOR, INCOMING_HOMEPAGE);
@@ -1577,6 +2056,7 @@ int main(int argc, char **argv)
     int unlink_sources = 0;
     int open_settings = 0;
     const char *user_preset = NULL;
+    const char *video_jobs_option = NULL;
     int i;
     struct stat source_info;
     char log_dir[MAX_PATH_LEN];
@@ -1663,6 +2143,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--dummy") == 0) dummy = 1;
         else if (strcmp(argv[i], "-u") == 0 || strcmp(argv[i], "--unlink") == 0) unlink_sources = 1;
         else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--settings") == 0) open_settings = 1;
+        else if ((strcmp(argv[i], "-j") == 0 || strcmp(argv[i], "--video_jobs") == 0) && i + 1 < argc) video_jobs_option = argv[++i];
         else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) { return 0; }
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { return 0; }
         else { print_usage(); return 2; }
@@ -1748,6 +2229,25 @@ int main(int argc, char **argv)
             return EXIT_FAILURE;
         }
     }
+    if (video_jobs_option != NULL) {
+        char *end = NULL;
+        long requested;
+        if (strcmp(video_jobs_option, "auto") == 0) {
+            snprintf(config.video_parallel_mode, sizeof(config.video_parallel_mode), "auto");
+        } else {
+            errno = 0;
+            requested = strtol(video_jobs_option, &end, 10);
+            if (errno != 0 || end == video_jobs_option || *end != '\0' ||
+                requested < 1 || requested > MAX_VIDEO_JOBS) {
+                log_message("ERROR", "--video_jobs must be auto or 1-%d", MAX_VIDEO_JOBS);
+                fclose(log_file);
+                return 2;
+            }
+            snprintf(config.video_parallel_mode, sizeof(config.video_parallel_mode), "fixed");
+            config.video_jobs = (int)requested;
+            if (config.video_max_jobs < config.video_jobs) config.video_max_jobs = config.video_jobs;
+        }
+    }
     config.use_handbrake = 1;
     if (config.handbrake_preset[0] != '/' && config.handbrake_preset[0] != '\0') {
         char preset_path[MAX_PATH_LEN];
@@ -1830,11 +2330,16 @@ int main(int argc, char **argv)
     {
         size_t video_count = 0;
         size_t video_index = 0;
+        int video_jobs;
+        char jobs_reason[256];
 
         for (i = 0; (size_t)i < list.count && !terminate_requested; i++) {
             if (list.items[i].kind == KIND_VIDEO) video_count++;
         }
-        printf("Video Process (total: %zu)\n", video_count);
+        video_jobs = decide_video_jobs(&config, video_count, jobs_reason, sizeof(jobs_reason));
+        if (dummy || !config.video_enabled || !config.use_handbrake) video_jobs = 1;
+        printf("Video Process (total: %zu, jobs: %d)\n", video_count, video_jobs);
+        log_message("INFO", "Video jobs: %d (%s)", video_jobs, jobs_reason);
         for (i = 0; (size_t)i < list.count && !terminate_requested; i++) {
             Item *item = &list.items[i];
             struct timespec item_started_at;
@@ -1850,6 +2355,8 @@ int main(int argc, char **argv)
                     write_dummy_file(item->dst_path) == 0) {
                     item->state = STATE_DUMMY;
                 }
+            } else if (item->kind == KIND_VIDEO && video_jobs > 1) {
+                continue; /* converted together below */
             } else if (item->kind == KIND_VIDEO) {
                 video_index++;
                 printf("\n[%zu/%zu] Encoding: %s\n", video_index, video_count, item->name);
@@ -1883,6 +2390,9 @@ int main(int argc, char **argv)
                 item->processing_seconds = elapsed_seconds(&item_started_at, &item_completed_at);
             }
             unlink_source_if_requested(item, unlink_sources);
+        }
+        if (video_jobs > 1 && !terminate_requested) {
+            failures += run_video_pool(&list, &config, video_jobs, video_count, unlink_sources);
         }
     }
     {

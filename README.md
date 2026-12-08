@@ -215,6 +215,7 @@ The C implementation reads these preset keys:
 | `remove_all_exif_data` | boolean | `false` | Remove EXIF with ImageMagick `-strip` |
 | `remove_only_gps_exif_data` | boolean | `false` | Read but not applied by the current implementation |
 | `HandBrake_presets_path` | string | none | HandBrake preset JSON path |
+| `video_process.HandBrake_hw_decoding` | boolean | `true` | On macOS, pass `--enable-hw-decoding videotoolbox` to HandBrakeCLI |
 
 The `output_ext` inside `video_process.ffmpeg` is an ffmpeg-specific setting
 and is not used as the image output extension.
@@ -225,6 +226,16 @@ preset is included at:
 ```text
 src/config/handbrake_preset.json
 ```
+
+HandBrakeCLI ignores the preset's `VideoHWDecode` value and decodes in software
+unless `--enable-hw-decoding` is given, so incoming passes it on macOS (13 or
+later). Decoding, cropping and scaling then run on the media engine together
+with the VideoToolbox encoder; sources VideoToolbox cannot decode fall back to
+software decoding automatically.
+
+The example HandBrake preset uses the VideoToolbox `speed` encoder preset,
+passes AAC audio through unchanged (other audio is encoded with Apple AAC), and
+turns automatic cropping off.
 
 ### Open the Configuration Directory
 

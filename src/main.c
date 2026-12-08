@@ -26,7 +26,7 @@
 #include <copyfile.h>
 #endif
 
-#define INCOMING_VERSION "1.0.7"
+#define INCOMING_VERSION "1.0.8"
 #define INCOMING_VENDOR "Week End Manufacture"
 #define INCOMING_HOMEPAGE "https://github.com/week-end-manufacture/incoming"
 #define MAX_PATH_LEN 4096

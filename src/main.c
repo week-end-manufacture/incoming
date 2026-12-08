@@ -27,6 +27,8 @@
 #endif
 
 #define INCOMING_VERSION "1.0.7"
+#define INCOMING_VENDOR "Week End Manufacture"
+#define INCOMING_HOMEPAGE "https://github.com/week-end-manufacture/incoming"
 #define MAX_PATH_LEN 4096
 
 typedef enum { KIND_VIDEO, KIND_IMAGE, KIND_ARCHIVE, KIND_OTHER } Kind;
@@ -70,6 +72,7 @@ typedef struct {
     int remove_all_exif;
     int remove_gps_exif;
     int use_handbrake;
+    int handbrake_hw_decode;
     int process_hidden;
     int create_log_dst_dir;
 } Config;
@@ -825,6 +828,7 @@ static int apply_preset_file(Config *config, const char *path)
     }
     setting_string(preset, "output_video_ext", config->output_video_ext, sizeof(config->output_video_ext));
     setting_string(preset, "HandBrake_presets_path", config->handbrake_preset, sizeof(config->handbrake_preset));
+    config->handbrake_hw_decode = setting_bool(preset, "HandBrake_hw_decoding", config->handbrake_hw_decode);
     free(preset);
     return 0;
 }
@@ -856,6 +860,7 @@ static int load_config(Config *config)
     }
     config->image_enabled = 1;
     config->video_enabled = 1;
+    config->handbrake_hw_decode = 1;
     config->process_hidden = 1;
     snprintf(config->image_ext, sizeof(config->image_ext), ".jpg,.jpeg,.png,.bmp,.tiff,.tif");
     snprintf(config->video_ext, sizeof(config->video_ext), ".asf,.avi,.flv,.mkv,.mov,.mp4,.mpeg,.ts,.webm,.wmv,.m4v,.mpg,.mts,.m2ts,.vob,.evo");
@@ -1180,6 +1185,16 @@ static int process_video(Item *item, const Config *config)
         argv[0] = "HandBrakeCLI"; argv[1] = "-i"; argv[2] = item->src_path;
         argv[3] = "-o"; argv[4] = temporary_path; argv[5] = "--preset-import-file";
         argv[6] = (char *)config->handbrake_preset; argv[7] = NULL;
+#if defined(__APPLE__)
+        /*
+         * HandBrakeCLI resets the preset's VideoHWDecode to software decoding
+         * unless this flag is given, so without it only the encoder runs on the
+         * media engine. Sources VideoToolbox cannot decode fall back to software.
+         */
+        if (config->handbrake_hw_decode) {
+            argv[7] = "--enable-hw-decoding"; argv[8] = "videotoolbox"; argv[9] = NULL;
+        }
+#endif
         result = run_handbrake_with_progress(argv);
     } else {
         argv[0] = "ffmpeg"; argv[1] = "-nostdin"; argv[2] = "-i"; argv[3] = item->src_path;
@@ -1532,8 +1547,16 @@ static int write_report(const char *log_dir, const ItemList *list,
     return 0;
 }
 
+static void print_version(void)
+{
+    printf("incoming version %s, built with C\n", INCOMING_VERSION);
+    printf("Made by %s\n", INCOMING_VENDOR);
+    printf("%s\n", INCOMING_HOMEPAGE);
+}
+
 static void print_usage(void)
 {
+    printf("incoming %s - convert images and videos, extract archives\n\n", INCOMING_VERSION);
     puts("Usage: incoming [options]");
     puts("  -i, --src_dir_path PATH  Source directory or file");
     puts("  -o, --dst_dir_path PATH  Destination directory");
@@ -1543,6 +1566,7 @@ static void print_usage(void)
     puts("  -u, --unlink              Delete processed source files");
     puts("  -v, --version             Show version");
     puts("  -h, --help                Show this help");
+    printf("\nMade by %s - %s\n", INCOMING_VENDOR, INCOMING_HOMEPAGE);
 }
 
 int main(int argc, char **argv)
@@ -1566,7 +1590,7 @@ int main(int argc, char **argv)
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
-            printf("incoming version %s, built with C\n", INCOMING_VERSION);
+            print_version();
             return 0;
         }
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {

@@ -31,9 +31,11 @@ EOF
 cp "$FAKEBIN/magick" "$FAKEBIN/convert"
 
 # HandBrakeCLI -i SRC -o OUT --preset-import-file PRESET
-cat > "$FAKEBIN/HandBrakeCLI" <<'EOF'
+# Arguments are recorded in $WORK/handbrake.args for the checks below.
+cat > "$FAKEBIN/HandBrakeCLI" <<EOF
 #!/bin/sh
-cp "$2" "$4"
+echo "\$*" >> "$WORK/handbrake.args"
+cp "\$2" "\$4"
 echo "Encoding: task 1 of 1, 100.00 %"
 EOF
 
@@ -133,6 +135,27 @@ echo v > "$T/in/clip.mov"
 run -i "$T/in" -o "$T/out"; status=$?
 check "exit status 0" '[ $status -eq 0 ]'
 check "mp4 written" '[ -f "$T/out/clip.mp4" ]'
+
+echo "HandBrake hardware decoding follows platform and preset"
+new_home hwdec
+T="$WORK/hwdec"; mkdir -p "$T/in"
+echo v > "$T/in/clip.mov"
+rm -f "$WORK/handbrake.args"
+run -i "$T/in" -o "$T/out"
+if [ "$(uname -s)" = Darwin ]; then
+    check "videotoolbox decoding requested on macOS" \
+        'grep -q -- "--enable-hw-decoding videotoolbox" "$WORK/handbrake.args"'
+else
+    check "no videotoolbox decoding off macOS" \
+        '! grep -q -- "--enable-hw-decoding" "$WORK/handbrake.args"'
+fi
+sed 's/"video_process":{/"video_process":{"HandBrake_hw_decoding":false,/' \
+    "$HOME/.config/incoming/preset/preset.json" > "$WORK/preset.tmp" &&
+    mv "$WORK/preset.tmp" "$HOME/.config/incoming/preset/preset.json"
+rm -f "$WORK/handbrake.args"
+run -i "$T/in" -o "$T/out2"
+check "HandBrake_hw_decoding false turns it off" \
+    '[ -f "$WORK/handbrake.args" ] && ! grep -q -- "--enable-hw-decoding" "$WORK/handbrake.args"'
 
 echo "relative single-file source"
 new_home single

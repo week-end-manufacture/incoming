@@ -233,7 +233,7 @@ The C implementation reads these preset keys:
 | `video_process.parallel_encoding.mode` | string | `auto` | `auto`, `fixed` or `off`; see Concurrent Video Encoding |
 | `video_process.parallel_encoding.jobs` | integer | `2` | Videos converted at once in `fixed` mode (1-16) |
 | `video_process.parallel_encoding.encode_engines` | integer | `0` | Hardware encode engines; `0` detects them |
-| `video_process.parallel_encoding.jobs_per_engine` | integer | `2` | Jobs per encode engine in `auto` mode |
+| `video_process.parallel_encoding.jobs_per_engine` | integer | `3` | Jobs per encode engine in `auto` mode |
 | `video_process.parallel_encoding.max_jobs` | integer | `8` | Upper limit in every mode |
 
 The `output_ext` inside `video_process.ffmpeg` is an ffmpeg-specific setting
@@ -260,7 +260,10 @@ turns automatic cropping off.
 
 Several HandBrake jobs can run at once. A single HandBrake job does not keep a
 hardware encoder busy all the time (demuxing, audio, filters and file I/O run
-on the CPU between frames), so a second job fills those gaps.
+on the CPU between frames), so more jobs fill those gaps. Measured on an
+Apple M4 Pro (one encode engine) with nine 1080p/4K clips: 2 jobs were 1.3x
+faster than 1, 3 jobs 1.5-1.6x, and 4 jobs no faster than 3. That is why
+`auto` uses 3 jobs per encode engine.
 
 ```json
 "video_process":{
@@ -268,7 +271,7 @@ on the CPU between frames), so a second job fills those gaps.
         "mode":"auto",
         "jobs":2,
         "encode_engines":0,
-        "jobs_per_engine":2,
+        "jobs_per_engine":3,
         "max_jobs":8
     }
 }

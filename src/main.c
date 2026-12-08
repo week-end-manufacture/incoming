@@ -908,7 +908,7 @@ static int load_config(Config *config)
     snprintf(config->video_parallel_mode, sizeof(config->video_parallel_mode), "auto");
     config->video_jobs = 2;
     config->video_encode_engines = 0;
-    config->video_jobs_per_engine = 2;
+    config->video_jobs_per_engine = 3;
     config->video_max_jobs = 8;
     config->process_hidden = 1;
     snprintf(config->image_ext, sizeof(config->image_ext), ".jpg,.jpeg,.png,.bmp,.tiff,.tif");

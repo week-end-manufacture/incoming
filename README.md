@@ -55,6 +55,11 @@ Archives are extracted in the directory containing the source archive, not in
 the output directory. The program creates a directory named
 `<filename>_zip`, `<filename>_rar`, or `<filename>_7z`.
 
+Archives are extracted before the input is scanned, so their contents are
+converted or copied in the same run (to `<output>/<filename>_zip/...`).
+Extraction never asks for input; files left by an earlier extraction are
+overwritten.
+
 ### Other Files
 
 Files with unsupported extensions are copied without conversion while
@@ -304,9 +309,11 @@ Only the specified file is processed.
 
 1. Load the configuration and selected preset.
 2. Validate the input path and create the output directory.
-3. Recursively scan the input directory, if the input is a directory.
-4. Process images first, followed by videos, archives, and other files.
-5. Print a summary of incoming and outgoing sizes.
+3. Extract archives found in the input.
+4. Recursively scan the input directory, if the input is a directory. If the
+   output directory is inside the input directory, it is skipped.
+5. Process images first, followed by videos and other files.
+6. Print a summary of incoming and outgoing sizes.
 
 If the input and output directories are the same, the program uses a directory
 with `[IC]` prepended to the original directory name. For example, an input
@@ -315,6 +322,13 @@ directory of `/Users/you/Incoming` produces `/Users/you/[IC]Incoming`.
 Ordinary files and conversion results retain their relative paths under the
 input directory. Output extensions are changed according to the selected
 preset.
+
+Each output is written to a hidden `.ic-partial-*` file first and renamed into
+place only when it is complete, so a failed or interrupted conversion never
+leaves a truncated file under the final name. If two inputs in one run would
+produce the same output (for example `photo.png` and `photo.jpg` both become
+`photo.jpg`), the later one is written as `photo (1).jpg` instead of
+overwriting the first.
 
 ## Logs and Errors
 
@@ -330,7 +344,14 @@ exits unsuccessfully when the input path is invalid or the output directory
 cannot be created.
 
 If an external command is missing or a file conversion fails, the program
-records an error or warning and continues with other files when possible.
+records an error and continues with other files when possible.
+
+Exit status:
+
+- `0`: every file was processed.
+- `1`: at least one file failed, or the input or output path was invalid.
+- `2`: unknown command-line option.
+- `128 + signal`: stopped by `SIGINT` or `SIGTERM`.
 
 ## Development
 
@@ -338,8 +359,13 @@ records an error or warning and continues with other files when possible.
 cd src
 make
 ./incoming --help
+make test
 make clean
 ```
+
+`make test` runs `tests/run_tests.sh`, which replaces ImageMagick, HandBrake
+and 7z with small fake programs, so only `unzip` and `zip` are needed. GitHub
+Actions builds with `-Werror` and runs the tests on Linux and macOS.
 
 The default compiler options are:
 

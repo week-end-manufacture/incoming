@@ -1,3 +1,8 @@
+#if defined(__linux__)
+#define _GNU_SOURCE
+#elif defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 
 #include <dirent.h>
@@ -17,6 +22,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#if defined(__APPLE__)
+#include <copyfile.h>
+#endif
 
 #define INCOMING_VERSION "1.0.6"
 #define MAX_PATH_LEN 4096
@@ -66,9 +74,19 @@ typedef struct {
     int create_log_dst_dir;
 } Config;
 
+typedef struct {
+    char **slots;
+    size_t count;
+    size_t capacity;
+} PathSet;
+
 static FILE *log_file;
 static volatile sig_atomic_t terminate_requested;
 static volatile sig_atomic_t active_child = -1;
+static PathSet reserved_outputs;
+static dev_t excluded_dir_dev;
+static ino_t excluded_dir_ino;
+static int excluded_dir_set;
 
 static void log_message(const char *level, const char *format, ...);
 
@@ -127,6 +145,24 @@ static void log_message(const char *level, const char *format, ...)
     }
 }
 
+static void log_file_only(const char *level, const char *format, ...)
+{
+    char timestamp[32];
+    time_t now;
+    struct tm tm_now;
+    va_list args;
+
+    if (log_file == NULL) return;
+    now = time(NULL);
+    localtime_r(&now, &tm_now);
+    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", &tm_now);
+    fprintf(log_file, "[%s|%s|incoming] ", timestamp, level);
+    va_start(args, format);
+    vfprintf(log_file, format, args);
+    va_end(args);
+    fputc('\n', log_file);
+}
+
 static int get_monotonic_time(struct timespec *out)
 {
     if (clock_gettime(CLOCK_MONOTONIC, out) != 0) {
@@ -168,6 +204,71 @@ static char *duplicate_string(const char *value)
     return copy;
 }
 
+static void set_string(char **field, const char *value)
+{
+    char *copy = duplicate_string(value);
+    free(*field);
+    *field = copy;
+}
+
+static size_t hash_path(const char *path)
+{
+    size_t hash = (size_t)14695981039346656037ULL;
+    while (*path != '\0') {
+        hash ^= (unsigned char)*path++;
+        hash *= (size_t)1099511628211ULL;
+    }
+    return hash;
+}
+
+static int path_set_contains(const PathSet *set, const char *path)
+{
+    size_t index;
+    if (set->capacity == 0) return 0;
+    for (index = hash_path(path) & (set->capacity - 1); set->slots[index] != NULL;
+         index = (index + 1) & (set->capacity - 1)) {
+        if (strcmp(set->slots[index], path) == 0) return 1;
+    }
+    return 0;
+}
+
+static void path_set_insert_owned(PathSet *set, char *path)
+{
+    size_t index;
+    if ((set->count + 1) * 2 > set->capacity) {
+        size_t next = set->capacity == 0 ? 256 : set->capacity * 2;
+        char **slots = calloc(next, sizeof(*slots));
+        size_t i;
+        if (slots == NULL) {
+            perror("calloc");
+            exit(EXIT_FAILURE);
+        }
+        for (i = 0; i < set->capacity; i++) {
+            if (set->slots[i] == NULL) continue;
+            for (index = hash_path(set->slots[i]) & (next - 1); slots[index] != NULL;
+                 index = (index + 1) & (next - 1)) {
+            }
+            slots[index] = set->slots[i];
+        }
+        free(set->slots);
+        set->slots = slots;
+        set->capacity = next;
+    }
+    for (index = hash_path(path) & (set->capacity - 1); set->slots[index] != NULL;
+         index = (index + 1) & (set->capacity - 1)) {
+    }
+    set->slots[index] = path;
+    set->count++;
+}
+
+static void path_set_free(PathSet *set)
+{
+    size_t i;
+    for (i = 0; i < set->capacity; i++) free(set->slots[i]);
+    free(set->slots);
+    memset(set, 0, sizeof(*set));
+}
+
 static void trim_trailing_slash(char *path)
 {
     size_t length = strlen(path);
@@ -187,6 +288,75 @@ static const char *extension_of(const char *name)
     const char *slash = strrchr(name, '/');
     const char *dot = strrchr(name, '.');
     return dot != NULL && (slash == NULL || dot > slash) ? dot : "";
+}
+
+/*
+ * Pick the output path for this run. Two inputs that map to the same output
+ * (for example photo.png and photo.jpg both becoming photo.jpg) must not
+ * overwrite each other, so later ones get " (1)", " (2)", ... appended.
+ */
+static int reserve_output_path(const char *desired, char *out, size_t out_size)
+{
+    const char *extension = extension_of(desired);
+    int stem_length = (int)(extension - desired);
+    unsigned int attempt;
+
+    if (!path_set_contains(&reserved_outputs, desired)) {
+        if (snprintf(out, out_size, "%s", desired) >= (int)out_size) return -1;
+        path_set_insert_owned(&reserved_outputs, duplicate_string(out));
+        return 0;
+    }
+    for (attempt = 1; attempt < 100000; attempt++) {
+        int written = snprintf(out, out_size, "%.*s (%u)%s",
+                               stem_length, desired, attempt, extension);
+        if (written < 0 || (size_t)written >= out_size) return -1;
+        if (!path_set_contains(&reserved_outputs, out)) {
+            log_message("WARNING", "Output '%s' is already used in this run; writing '%s'",
+                        desired, out);
+            path_set_insert_owned(&reserved_outputs, duplicate_string(out));
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/*
+ * Build a hidden temporary path next to the final output. The original
+ * extension is kept so converters can still infer the output format.
+ */
+static int temporary_output_path(const char *final_path, char *out, size_t out_size)
+{
+    const char *slash = strrchr(final_path, '/');
+    int written;
+
+    if (slash == NULL) {
+        written = snprintf(out, out_size, ".ic-partial-%ld-%s", (long)getpid(), final_path);
+    } else {
+        written = snprintf(out, out_size, "%.*s/.ic-partial-%ld-%s",
+                           (int)(slash - final_path), final_path, (long)getpid(), slash + 1);
+    }
+    if (written < 0 || (size_t)written >= out_size) return -1;
+    if (unlink(out) != 0 && errno != ENOENT) return -1;
+    return 0;
+}
+
+static int commit_output(const char *temporary_path, const char *final_path)
+{
+    if (rename(temporary_path, final_path) != 0) {
+        log_message("ERROR", "Unable to move '%s' to '%s': %s",
+                    temporary_path, final_path, strerror(errno));
+        unlink(temporary_path);
+        return -1;
+    }
+    return 0;
+}
+
+static void discard_output(const char *temporary_path)
+{
+    if (unlink(temporary_path) != 0 && errno != ENOENT) {
+        log_message("WARNING", "Unable to remove partial output '%s': %s",
+                    temporary_path, strerror(errno));
+    }
 }
 
 static int extension_in_list(const char *extension, const char *list)
@@ -232,51 +402,99 @@ static int mkdir_p(const char *path)
     return mkdir(buffer, 0755) == 0 || errno == EEXIST ? 0 : -1;
 }
 
-static int copy_file(const char *source, const char *destination)
+static int copy_descriptor(int input, int output, const char *source, const char *destination)
 {
-    int input = open(source, O_RDONLY);
-    int output;
-    char buffer[1024 * 128];
+    char buffer[1024 * 256];
     ssize_t read_count;
 
+#if defined(__linux__)
+    for (;;) {
+        ssize_t copied = copy_file_range(input, NULL, output, NULL, (size_t)1 << 30, 0);
+        if (copied > 0) continue;
+        if (copied == 0) return 0;
+        if (errno == EINTR && !terminate_requested) continue;
+        if (errno != EXDEV && errno != ENOSYS && errno != EINVAL &&
+            errno != EOPNOTSUPP && errno != EBADF && errno != EPERM) {
+            log_message("ERROR", "Unable to copy '%s' to '%s': %s",
+                        source, destination, strerror(errno));
+            return -1;
+        }
+        break;
+    }
+#endif
+    for (;;) {
+        read_count = read(input, buffer, sizeof(buffer));
+        if (read_count == 0) return 0;
+        if (read_count < 0) {
+            if (errno == EINTR && !terminate_requested) continue;
+            log_message("ERROR", "Unable to read source file '%s': %s", source, strerror(errno));
+            return -1;
+        }
+        {
+            ssize_t offset = 0;
+            while (offset < read_count) {
+                ssize_t written = write(output, buffer + offset, (size_t)(read_count - offset));
+                if (written < 0 && errno == EINTR && !terminate_requested) continue;
+                if (written <= 0) {
+                    log_message("ERROR", "Unable to write destination file '%s': %s",
+                                destination, strerror(errno));
+                    return -1;
+                }
+                offset += written;
+            }
+        }
+    }
+}
+
+/*
+ * Copy into a temporary file and rename it into place, so an interrupted or
+ * failed copy never leaves a truncated file under the final name.
+ */
+static int copy_file(const char *source, const char *destination)
+{
+    char temporary_path[MAX_PATH_LEN];
+    int input;
+    int output;
+    int result;
+
+    if (temporary_output_path(destination, temporary_path, sizeof(temporary_path)) != 0) {
+        log_message("ERROR", "Unable to prepare temporary file for '%s'", destination);
+        return -1;
+    }
+#if defined(__APPLE__)
+    /* Clones on APFS (no data copied); falls back to a regular copy elsewhere. */
+    if (copyfile(source, temporary_path, NULL, COPYFILE_CLONE) == 0) {
+        return commit_output(temporary_path, destination);
+    }
+    discard_output(temporary_path);
+#endif
+    input = open(source, O_RDONLY);
     if (input < 0) {
         log_message("ERROR", "Unable to open source file '%s': %s", source, strerror(errno));
         return -1;
     }
-    output = open(destination, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    output = open(temporary_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
     if (output < 0) {
         log_message("ERROR", "Unable to create destination file '%s': %s",
-                    destination, strerror(errno));
+                    temporary_path, strerror(errno));
         close(input);
         return -1;
     }
-    while ((read_count = read(input, buffer, sizeof(buffer))) > 0) {
-        ssize_t offset = 0;
-        while (offset < read_count) {
-            ssize_t written = write(output, buffer + offset, (size_t)(read_count - offset));
-            if (written <= 0) {
-                log_message("ERROR", "Unable to write destination file '%s': %s",
-                            destination, strerror(errno));
-                close(input);
-                close(output);
-                return -1;
-            }
-            offset += written;
-        }
-    }
-    if (read_count < 0) {
-        log_message("ERROR", "Unable to read source file '%s': %s", source, strerror(errno));
-    }
+    result = copy_descriptor(input, output, source, destination);
     if (close(input) != 0) {
         log_message("ERROR", "Unable to close source file '%s': %s", source, strerror(errno));
-        return -1;
+        result = -1;
     }
     if (close(output) != 0) {
         log_message("ERROR", "Unable to close destination file '%s': %s",
-                    destination, strerror(errno));
+                    temporary_path, strerror(errno));
+        result = -1;
+    }
+    if (result != 0) {
+        discard_output(temporary_path);
         return -1;
     }
-    return read_count == 0 ? 0 : -1;
+    return commit_output(temporary_path, destination);
 }
 
 static int write_dummy_file(const char *path)
@@ -300,7 +518,8 @@ static int write_dummy_file(const char *path)
 }
 
 static void list_add(ItemList *list, const char *src_dir, const char *dst_dir,
-                     const char *name, Kind kind, State state, off_t size)
+                     const char *name, const char *src_path, const char *dst_path,
+                     Kind kind, State state, off_t size)
 {
     Item *item;
     if (list->count == list->capacity) {
@@ -319,12 +538,8 @@ static void list_add(ItemList *list, const char *src_dir, const char *dst_dir,
     item->dst_dir = duplicate_string(dst_dir);
     item->name = duplicate_string(name);
     item->extension = duplicate_string(extension_of(name));
-    item->src_path = calloc(MAX_PATH_LEN, 1);
-    item->dst_path = calloc(MAX_PATH_LEN, 1);
-    if (item->src_path == NULL || item->dst_path == NULL) {
-        perror("calloc");
-        exit(EXIT_FAILURE);
-    }
+    item->src_path = duplicate_string(src_path);
+    item->dst_path = duplicate_string(dst_path);
     item->kind = kind;
     item->state = state;
     item->incoming_size = size;
@@ -360,14 +575,15 @@ static void scan_directory(const char *source, const char *destination,
             continue;
         }
         if (S_ISDIR(info.st_mode)) {
-            char nested_destination[MAX_PATH_LEN];
-            if (path_join(nested_destination, sizeof(nested_destination), destination, entry->d_name) == 0)
-                scan_directory(source_path, nested_destination, config, list);
+            if (excluded_dir_set && info.st_dev == excluded_dir_dev && info.st_ino == excluded_dir_ino) {
+                log_message("INFO", "Skipping destination directory inside source: '%s'", source_path);
+                continue;
+            }
+            scan_directory(source_path, destination_path, config, list);
         } else if (S_ISREG(info.st_mode)) {
-            list_add(list, source, destination, entry->d_name,
+            if (strncmp(entry->d_name, ".ic-partial-", 12) == 0) continue;
+            list_add(list, source, destination, entry->d_name, source_path, destination_path,
                      classify(extension_of(entry->d_name), config), STATE_INCOMING, info.st_size);
-            snprintf(list->items[list->count - 1].src_path, MAX_PATH_LEN, "%s", source_path);
-            snprintf(list->items[list->count - 1].dst_path, MAX_PATH_LEN, "%s", destination_path);
         }
     }
     closedir(directory);
@@ -659,12 +875,24 @@ static int load_config(Config *config)
     return 0;
 }
 
+/* Child processes must never wait for keyboard input (e.g. unzip's overwrite prompt). */
+static void redirect_stdin_to_null(void)
+{
+    int null_fd = open("/dev/null", O_RDONLY);
+    if (null_fd < 0) return;
+    if (null_fd != STDIN_FILENO) {
+        dup2(null_fd, STDIN_FILENO);
+        close(null_fd);
+    }
+}
+
 static int run_process(char *const argv[])
 {
     pid_t child = fork();
     int status;
     if (child < 0) return -1;
     if (child == 0) {
+        redirect_stdin_to_null();
         execvp(argv[0], argv);
         perror(argv[0]);
         _exit(127);
@@ -713,6 +941,7 @@ static int run_handbrake_with_progress(char *const argv[])
         char *child_argv[16];
         size_t argument_count = 0;
         close(pipe_fds[0]);
+        redirect_stdin_to_null();
         if (dup2(pipe_fds[1], STDOUT_FILENO) < 0 || dup2(pipe_fds[1], STDERR_FILENO) < 0) {
             dprintf(pipe_fds[1], "incoming: cannot redirect HandBrake output: %s\n", strerror(errno));
             _exit(127);
@@ -822,8 +1051,9 @@ static int run_handbrake_with_progress(char *const argv[])
         char processing_time[32];
         format_current_timestamp(completed_timestamp, sizeof(completed_timestamp));
         format_elapsed_time(&started_at, &completed_at, processing_time, sizeof(processing_time));
-        printf("\r  ╰─  DONE [%s] (processing time: %s)%12s\n",
-               completed_timestamp, processing_time, "");
+        int succeeded = WIFEXITED(status) && WEXITSTATUS(status) == 0 && !read_error;
+        printf("\r  ╰─  %s [%s] (processing time: %s)%12s\n",
+               succeeded ? "DONE" : "FAILED", completed_timestamp, processing_time, "");
     }
     
     fflush(stdout);
@@ -841,121 +1071,187 @@ static int run_handbrake_with_progress(char *const argv[])
     return 0;
 }
 
-static int process_image(Item *item, const Config *config)
+/* Replace the extension of name with new_extension and join it onto directory. */
+static int converted_output_path(const char *directory, const char *name,
+                                 const char *new_extension, char *out, size_t out_size)
 {
     char output_name[MAX_PATH_LEN];
-    char output_path[MAX_PATH_LEN];
-    struct stat info;
-    const char *base = strrchr(item->name, '/');
+    char desired[MAX_PATH_LEN];
+    const char *base = strrchr(name, '/');
     char *dot;
-    char *argv[16];
+
+    if (snprintf(output_name, sizeof(output_name), "%s", base == NULL ? name : base + 1) >=
+        (int)sizeof(output_name)) return -1;
+    dot = strrchr(output_name, '.');
+    if (dot != NULL && dot != output_name) *dot = '\0';
+    if (strlen(output_name) + strlen(new_extension) >= sizeof(output_name)) return -1;
+    strcat(output_name, new_extension);
+    if (path_join(desired, sizeof(desired), directory, output_name) != 0) return -1;
+    return reserve_output_path(desired, out, out_size);
+}
+
+static void mark_outgoing(Item *item, const char *output_path, off_t size)
+{
+    item->state = STATE_OUTGOING;
+    item->outgoing_size = size;
+    item->outgoing_completed = 1;
+    set_string(&item->dst_path, output_path);
+}
+
+static int process_image(Item *item, const Config *config)
+{
+    char output_path[MAX_PATH_LEN];
+    char temporary_path[MAX_PATH_LEN];
+    char quality[16];
+    struct stat info;
+    char *argv[8];
+    int argc = 0;
+
     if (!config->image_enabled) return 0;
     if (require_regular_file(item->src_path, "image source", &info) != 0) return -1;
-    snprintf(output_name, sizeof(output_name), "%s", base == NULL ? item->name : base + 1);
-    dot = strrchr(output_name, '.');
-    if (dot != NULL) *dot = '\0';
-    strncat(output_name, config->output_image_ext, sizeof(output_name) - strlen(output_name) - 1);
-    if (mkdir_p(item->dst_dir) != 0 || path_join(output_path, sizeof(output_path), item->dst_dir, output_name) != 0) return -1;
-    char quality[16];
-    snprintf(quality, sizeof(quality), "%d", config->output_quality);
-    argv[0] = "magick";
-    argv[1] = item->src_path;
-    argv[2] = "-quality";
-    argv[3] = quality;
-    if (config->remove_all_exif) {
-        argv[4] = "-strip";
-        argv[5] = output_path;
-        argv[6] = NULL;
-    } else {
-        argv[4] = output_path;
-        argv[5] = NULL;
+    if (mkdir_p(item->dst_dir) != 0) {
+        log_message("ERROR", "Unable to create destination directory '%s': %s",
+                    item->dst_dir, strerror(errno));
+        return -1;
     }
+    if (converted_output_path(item->dst_dir, item->name, config->output_image_ext,
+                              output_path, sizeof(output_path)) != 0 ||
+        temporary_output_path(output_path, temporary_path, sizeof(temporary_path)) != 0) {
+        log_message("ERROR", "Output path is too long for '%s'", item->src_path);
+        return -1;
+    }
+    snprintf(quality, sizeof(quality), "%d", config->output_quality);
+    argv[argc++] = "magick";
+    argv[argc++] = item->src_path;
+    argv[argc++] = "-quality";
+    argv[argc++] = quality;
+    if (config->remove_all_exif) argv[argc++] = "-strip";
+    argv[argc++] = temporary_path;
+    argv[argc] = NULL;
     if (run_process(argv) != 0) {
+        discard_output(temporary_path);
         if (terminate_requested) return -1;
         argv[0] = "convert";
         if (run_process(argv) != 0) {
+            discard_output(temporary_path);
             log_message("ERROR", "Image conversion failed for '%s' (install ImageMagick)", item->src_path);
             return -1;
         }
     }
-    if (require_regular_file(output_path, "image output", &info) != 0) return -1;
-    item->state = STATE_OUTGOING;
-    item->outgoing_size = info.st_size;
-    item->outgoing_completed = 1;
-    snprintf(item->dst_path, MAX_PATH_LEN, "%s", output_path);
+    if (require_regular_file(temporary_path, "image output", &info) != 0) {
+        discard_output(temporary_path);
+        return -1;
+    }
+    if (commit_output(temporary_path, output_path) != 0) return -1;
+    mark_outgoing(item, output_path, info.st_size);
     return 0;
 }
 
 static int process_video(Item *item, const Config *config)
 {
-    char output_name[MAX_PATH_LEN];
     char output_path[MAX_PATH_LEN];
+    char temporary_path[MAX_PATH_LEN];
     struct stat info;
-    char *dot;
     char *argv[10];
+    int result;
+
     if (!config->video_enabled) return 0;
     if (require_regular_file(item->src_path, "video source", &info) != 0) return -1;
-    snprintf(output_name, sizeof(output_name), "%s", item->name);
-    dot = strrchr(output_name, '.');
-    if (dot != NULL) *dot = '\0';
-    strncat(output_name, config->output_video_ext, sizeof(output_name) - strlen(output_name) - 1);
-    if (mkdir_p(item->dst_dir) != 0 || path_join(output_path, sizeof(output_path), item->dst_dir, output_name) != 0) return -1;
-    printf("%s ==> %s via incoming\n", item->name, config->output_video_ext);
     if (config->use_handbrake) {
-        if (config->handbrake_preset[0] == '\0' ||
-            require_regular_file(config->handbrake_preset, "HandBrake preset", &info) != 0) {
-            if (config->handbrake_preset[0] == '\0') {
-                log_message("ERROR", "HandBrake preset path is not configured");
-            }
+        if (config->handbrake_preset[0] == '\0') {
+            log_message("ERROR", "HandBrake preset path is not configured");
             return -1;
         }
-        argv[0] = "HandBrakeCLI"; argv[1] = "-i"; argv[2] = item->src_path;
-        argv[3] = "-o"; argv[4] = output_path; argv[5] = "--preset-import-file";
-        argv[6] = (char *)config->handbrake_preset; argv[7] = NULL;
-    } else {
-        argv[0] = "ffmpeg"; argv[1] = "-i"; argv[2] = item->src_path;
-        argv[3] = output_path; argv[4] = NULL;
+        if (require_regular_file(config->handbrake_preset, "HandBrake preset", &info) != 0) return -1;
     }
-    if ((config->use_handbrake ? run_handbrake_with_progress(argv) : run_process(argv)) != 0) {
+    if (mkdir_p(item->dst_dir) != 0) {
+        log_message("ERROR", "Unable to create destination directory '%s': %s",
+                    item->dst_dir, strerror(errno));
+        return -1;
+    }
+    if (converted_output_path(item->dst_dir, item->name, config->output_video_ext,
+                              output_path, sizeof(output_path)) != 0 ||
+        temporary_output_path(output_path, temporary_path, sizeof(temporary_path)) != 0) {
+        log_message("ERROR", "Output path is too long for '%s'", item->src_path);
+        return -1;
+    }
+    printf("%s ==> %s via incoming\n", item->name, config->output_video_ext);
+    if (config->use_handbrake) {
+        argv[0] = "HandBrakeCLI"; argv[1] = "-i"; argv[2] = item->src_path;
+        argv[3] = "-o"; argv[4] = temporary_path; argv[5] = "--preset-import-file";
+        argv[6] = (char *)config->handbrake_preset; argv[7] = NULL;
+        result = run_handbrake_with_progress(argv);
+    } else {
+        argv[0] = "ffmpeg"; argv[1] = "-nostdin"; argv[2] = "-i"; argv[3] = item->src_path;
+        argv[4] = temporary_path; argv[5] = NULL;
+        result = run_process(argv);
+    }
+    if (result != 0) {
+        discard_output(temporary_path);
         log_message("ERROR", "Video conversion failed for '%s'", item->src_path);
         return -1;
     }
-    if (require_regular_file(output_path, "video output", &info) != 0) return -1;
-    item->state = STATE_OUTGOING;
-    item->outgoing_size = info.st_size;
-    item->outgoing_completed = 1;
-    snprintf(item->dst_path, MAX_PATH_LEN, "%s", output_path);
+    if (require_regular_file(temporary_path, "video output", &info) != 0) {
+        discard_output(temporary_path);
+        return -1;
+    }
+    if (commit_output(temporary_path, output_path) != 0) return -1;
+    mark_outgoing(item, output_path, info.st_size);
     return 0;
 }
 
-static int extract_archive(Item *item, const Config *config)
+/*
+ * Extract an archive into "<name>_<type>" next to it. Extraction runs
+ * non-interactively and overwrites files left by an earlier run.
+ */
+static int extract_archive(Item *item, char *directory, size_t directory_size)
 {
-    char directory[MAX_PATH_LEN];
     char name[MAX_PATH_LEN];
+    char destination_arg[MAX_PATH_LEN + 3];
     struct stat info;
+    const char *type;
     char *dot;
-    char *argv[8];
-    (void)config;
+    char *argv[10];
+
     if (require_regular_file(item->src_path, "archive source", &info) != 0) return -1;
     snprintf(name, sizeof(name), "%s", item->name);
     dot = strrchr(name, '.');
     if (dot != NULL) *dot = '\0';
-    snprintf(directory, sizeof(directory), "%s/%s_%s", item->src_dir, name,
-             strcasecmp(item->extension, ".zip") == 0 ? "zip" :
-             strcasecmp(item->extension, ".rar") == 0 ? "rar" : "7z");
-    if (mkdir_p(directory) != 0) return -1;
-    if (strcasecmp(item->extension, ".zip") == 0) {
-        argv[0] = "unzip"; argv[1] = "-q"; argv[2] = item->src_path; argv[3] = "-d"; argv[4] = directory; argv[5] = NULL;
+    type = strcasecmp(item->extension, ".zip") == 0 ? "zip" :
+           strcasecmp(item->extension, ".rar") == 0 ? "rar" : "7z";
+    {
+        int written = snprintf(directory, directory_size, "%s/%s_%s", item->src_dir, name, type);
+        if (written < 0 || (size_t)written >= directory_size) {
+            log_message("ERROR", "Extraction path is too long for '%s'", item->src_path);
+            return -1;
+        }
+    }
+    if (mkdir_p(directory) != 0) {
+        log_message("ERROR", "Unable to create extraction directory '%s': %s",
+                    directory, strerror(errno));
+        return -1;
+    }
+    if (strcmp(type, "zip") == 0) {
+        argv[0] = "unzip"; argv[1] = "-q"; argv[2] = "-o"; argv[3] = item->src_path;
+        argv[4] = "-d"; argv[5] = directory; argv[6] = NULL;
+    } else if (strcmp(type, "rar") == 0) {
+        /* unrar treats the destination as a path only when it ends with '/'. */
+        snprintf(destination_arg, sizeof(destination_arg), "%s/", directory);
+        argv[0] = "unrar"; argv[1] = "x"; argv[2] = "-o+"; argv[3] = "-y"; argv[4] = "-idq";
+        argv[5] = item->src_path; argv[6] = destination_arg; argv[7] = NULL;
     } else {
-        argv[0] = strcasecmp(item->extension, ".rar") == 0 ? "unrar" : "7z";
-        argv[1] = strcasecmp(item->extension, ".rar") == 0 ? "x" : "x";
-        argv[2] = item->src_path; argv[3] = directory; argv[4] = NULL;
+        /* 7z needs -o<dir>; a bare directory argument is read as a file filter. */
+        snprintf(destination_arg, sizeof(destination_arg), "-o%s", directory);
+        argv[0] = "7z"; argv[1] = "x"; argv[2] = "-y"; argv[3] = "-aoa"; argv[4] = "-bd";
+        argv[5] = destination_arg; argv[6] = item->src_path; argv[7] = NULL;
     }
     if (run_process(argv) == 0) {
         item->state = STATE_UNZIPPED;
+        log_message("INFO", "Extracted '%s' into '%s'", item->src_path, directory);
         return 0;
     }
-    log_message("WARNING", "Archive extraction skipped for '%s'", item->src_path);
+    log_message("ERROR", "Archive extraction failed for '%s' (is %s installed?)",
+                item->src_path, argv[0]);
     return -1;
 }
 
@@ -967,6 +1263,63 @@ static void free_items(ItemList *list)
         free(list->items[i].extension); free(list->items[i].src_path); free(list->items[i].dst_path);
     }
     free(list->items);
+    memset(list, 0, sizeof(*list));
+}
+
+/*
+ * Build the work list. Archives are extracted first (as the legacy version
+ * did) so their contents are converted in the same run.
+ */
+static void build_item_list(const Config *config, const char *source_parent,
+                            const char *source_name, int source_is_dir, int extract,
+                            ItemList *list, size_t *failures)
+{
+    size_t i;
+    size_t extracted = 0;
+
+    if (source_is_dir) {
+        scan_directory(config->src_dir, config->dst_dir, config, list);
+    } else {
+        char destination_path[MAX_PATH_LEN];
+        if (path_join(destination_path, sizeof(destination_path), config->dst_dir, source_name) != 0) {
+            log_message("ERROR", "Destination path is too long for '%s'", config->src_dir);
+            (*failures)++;
+            return;
+        }
+        list_add(list, source_parent, config->dst_dir, source_name, config->src_dir,
+                 destination_path, classify(extension_of(source_name), config),
+                 STATE_INCOMING, 0);
+        {
+            struct stat info;
+            if (stat(config->src_dir, &info) == 0) list->items[0].incoming_size = info.st_size;
+        }
+    }
+    if (!extract) return;
+    for (i = 0; i < list->count && !terminate_requested; i++) {
+        char directory[MAX_PATH_LEN];
+        if (list->items[i].kind != KIND_ARCHIVE) continue;
+        if (extract_archive(&list->items[i], directory, sizeof(directory)) != 0) {
+            (*failures)++;
+            continue;
+        }
+        extracted++;
+        if (!source_is_dir) {
+            char nested_destination[MAX_PATH_LEN];
+            const char *base = strrchr(directory, '/');
+            if (path_join(nested_destination, sizeof(nested_destination), config->dst_dir,
+                          base == NULL ? directory : base + 1) == 0) {
+                scan_directory(directory, nested_destination, config, list);
+            }
+            return;
+        }
+    }
+    if (extracted > 0 && source_is_dir && !terminate_requested) {
+        free_items(list);
+        scan_directory(config->src_dir, config->dst_dir, config, list);
+        for (i = 0; i < list->count; i++) {
+            if (list->items[i].kind == KIND_ARCHIVE) list->items[i].state = STATE_UNZIPPED;
+        }
+    }
 }
 
 static void format_size(off_t size, char *out, size_t out_size)
@@ -1207,6 +1560,9 @@ int main(int argc, char **argv)
     const char *home = getenv("HOME");
     const char *source_root = NULL;
     const char *log_filename;
+    size_t failures = 0;
+    char source_parent[MAX_PATH_LEN];
+    const char *source_name = NULL;
 
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
@@ -1305,7 +1661,17 @@ int main(int argc, char **argv)
         base = strrchr(parent, '/');
         if (base != NULL) {
             *base = '\0';
-            snprintf(config.dst_dir, sizeof(config.dst_dir), "%s/[IC]%s", parent, base + 1);
+            if (snprintf(config.dst_dir, sizeof(config.dst_dir), "%s/[IC]%s", parent, base + 1) >=
+                (int)sizeof(config.dst_dir)) {
+                log_message("ERROR", "Destination path is too long");
+                fclose(log_file);
+                return EXIT_FAILURE;
+            }
+        } else if (snprintf(config.dst_dir, sizeof(config.dst_dir), "[IC]%s", parent) >=
+                   (int)sizeof(config.dst_dir)) {
+            log_message("ERROR", "Destination path is too long");
+            fclose(log_file);
+            return EXIT_FAILURE;
         }
     }
     if (stat(config.src_dir, &source_info) != 0) {
@@ -1328,6 +1694,22 @@ int main(int argc, char **argv)
                     config.dst_dir, strerror(errno));
         fclose(log_file);
         return EXIT_FAILURE;
+    }
+    {
+        struct stat destination_info;
+        if (stat(config.dst_dir, &destination_info) == 0) {
+            if (source_root != NULL && destination_info.st_dev == source_info.st_dev &&
+                destination_info.st_ino == source_info.st_ino) {
+                log_message("ERROR", "Source and destination are the same directory: '%s'",
+                            config.src_dir);
+                fclose(log_file);
+                return EXIT_FAILURE;
+            }
+            /* Never feed earlier outputs back in when the destination is inside the source. */
+            excluded_dir_dev = destination_info.st_dev;
+            excluded_dir_ino = destination_info.st_ino;
+            excluded_dir_set = 1;
+        }
     }
     if (user_preset != NULL) {
         if (snprintf(config.default_preset, sizeof(config.default_preset),
@@ -1355,21 +1737,21 @@ int main(int argc, char **argv)
     }
     print_process_start(&config);
     if (S_ISREG(source_info.st_mode)) {
-        char *name = strrchr(config.src_dir, '/');
-        char parent[MAX_PATH_LEN];
-        snprintf(parent, sizeof(parent), "%s", config.src_dir);
-        name = strrchr(parent, '/');
-        if (name != NULL) { *name = '\0'; name++; }
-        else name = parent;
-        list_add(&list, parent, config.dst_dir, name, classify(extension_of(name), &config), STATE_INCOMING, source_info.st_size);
-        snprintf(list.items[0].src_path, MAX_PATH_LEN, "%s", config.src_dir);
-        path_join(list.items[0].dst_path, MAX_PATH_LEN, config.dst_dir, name);
-    } else {
-        scan_directory(config.src_dir, config.dst_dir, &config, &list);
+        const char *slash = strrchr(config.src_dir, '/');
+        if (slash == NULL) {
+            snprintf(source_parent, sizeof(source_parent), ".");
+            source_name = config.src_dir;
+        } else {
+            snprintf(source_parent, sizeof(source_parent), "%.*s",
+                     slash == config.src_dir ? 1 : (int)(slash - config.src_dir), config.src_dir);
+            source_name = slash + 1;
+        }
     }
+    build_item_list(&config, source_parent, source_name, source_root != NULL, !dummy,
+                    &list, &failures);
     log_message("INFO", "Incoming list (%zu files)", list.count);
     for (i = 0; (size_t)i < list.count; i++) {
-        log_message("INFO", "Incoming: '%s' (%lld bytes)",
+        log_file_only("INFO", "Incoming: '%s' (%lld bytes)",
                     list.items[i].src_path, (long long)list.items[i].incoming_size);
     }
     {
@@ -1400,8 +1782,8 @@ int main(int argc, char **argv)
                     write_dummy_file(item->dst_path) == 0) {
                     item->state = STATE_DUMMY;
                 }
-            } else {
-                process_image(item, &config);
+            } else if (process_image(item, &config) != 0) {
+                failures++;
             }
             if (item->outgoing_completed) {
                 if (get_monotonic_time(&item_completed_at) != 0) {
@@ -1444,23 +1826,28 @@ int main(int argc, char **argv)
                     write_dummy_file(item->dst_path) == 0) {
                     item->state = STATE_DUMMY;
                 }
-            } else if (item->kind == KIND_IMAGE) {
-                process_image(item, &config);
             } else if (item->kind == KIND_VIDEO) {
                 video_index++;
                 printf("\n[%zu/%zu] Encoding: %s\n", video_index, video_count, item->name);
                 fflush(stdout);
-                process_video(item, &config);
+                if (process_video(item, &config) != 0) failures++;
             } else if (item->kind == KIND_ARCHIVE) {
-                extract_archive(item, &config);
+                /* Already extracted while building the list. */
             } else if (item->state == STATE_INCOMING) {
+                char output_path[MAX_PATH_LEN];
                 struct stat info;
-                if (mkdir_p(item->dst_dir) == 0 &&
-                    copy_file(item->src_path, item->dst_path) == 0 &&
-                    require_regular_file(item->dst_path, "copied output", &info) == 0) {
-                    item->state = STATE_OUTGOING;
-                    item->outgoing_size = info.st_size;
-                    item->outgoing_completed = 1;
+                if (mkdir_p(item->dst_dir) != 0) {
+                    log_message("ERROR", "Unable to create destination directory '%s': %s",
+                                item->dst_dir, strerror(errno));
+                    failures++;
+                } else if (reserve_output_path(item->dst_path, output_path, sizeof(output_path)) != 0) {
+                    log_message("ERROR", "Output path is too long for '%s'", item->src_path);
+                    failures++;
+                } else if (copy_file(item->src_path, output_path) == 0 &&
+                           require_regular_file(output_path, "copied output", &info) == 0) {
+                    mark_outgoing(item, output_path, info.st_size);
+                } else {
+                    failures++;
                 }
             }
             if (item->outgoing_completed) {
@@ -1484,7 +1871,7 @@ int main(int argc, char **argv)
         for (i = 0; (size_t)i < list.count; i++) {
             const Item *item = &list.items[i];
             if (!item->outgoing_completed) continue;
-            log_message("INFO", "Outgoing: '%s' (from '%s', %lld bytes)",
+            log_file_only("INFO", "Outgoing: '%s' (from '%s', %lld bytes)",
                         item->dst_path, item->src_path, (long long)item->outgoing_size);
         }
     }
@@ -1510,6 +1897,11 @@ int main(int argc, char **argv)
         }
     }
     free_items(&list);
+    path_set_free(&reserved_outputs);
+    if (failures > 0) {
+        log_message("ERROR", "%zu file(s) failed; see the log for details", failures);
+    }
     if (log_file != NULL) fclose(log_file);
-    return terminate_requested ? 128 + terminate_requested : 0;
+    if (terminate_requested) return 128 + terminate_requested;
+    return failures > 0 ? EXIT_FAILURE : EXIT_SUCCESS;
 }

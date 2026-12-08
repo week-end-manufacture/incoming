@@ -1,0 +1,174 @@
+#!/bin/sh
+# Integration tests for incoming. Converters are replaced by small fake
+# programs on PATH, so ImageMagick, HandBrake, 7z and unrar are not needed.
+#
+# Usage: sh tests/run_tests.sh path/to/incoming
+
+set -u
+
+BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/incoming-tests.XXXXXX")
+PASS=0
+FAIL=0
+trap 'rm -rf "$WORK"' EXIT INT TERM
+
+fail() { echo "  FAIL: $1"; FAIL=$((FAIL + 1)); }
+pass() { PASS=$((PASS + 1)); }
+check() { if eval "$2"; then pass; else fail "$1"; fi; }
+
+# --- fake tools ------------------------------------------------------------
+FAKEBIN="$WORK/fakebin"
+mkdir -p "$FAKEBIN"
+
+# magick SRC -quality Q [-strip] OUT : copy SRC to OUT, or fail on demand.
+cat > "$FAKEBIN/magick" <<'EOF'
+#!/bin/sh
+src=$1
+for out; do :; done
+case "${src##*/}" in broken*) printf partial > "$out"; exit 1 ;; esac
+cp "$src" "$out"
+EOF
+cp "$FAKEBIN/magick" "$FAKEBIN/convert"
+
+# HandBrakeCLI -i SRC -o OUT --preset-import-file PRESET
+cat > "$FAKEBIN/HandBrakeCLI" <<'EOF'
+#!/bin/sh
+cp "$2" "$4"
+echo "Encoding: task 1 of 1, 100.00 %"
+EOF
+
+# 7z x -y -aoa -bd -oDIR ARCHIVE : the destination must come as -oDIR.
+cat > "$FAKEBIN/7z" <<'EOF'
+#!/bin/sh
+dir=
+for arg; do case "$arg" in -o*) dir=${arg#-o} ;; esac; done
+[ -n "$dir" ] || { echo "no -o argument" >&2; exit 2; }
+for arg; do last=$arg; done
+cd "$dir" && unzip -q -o "$last"
+EOF
+chmod +x "$FAKEBIN"/*
+
+PATH="$FAKEBIN:$PATH"
+export PATH
+
+new_home() {
+    HOME="$WORK/home-$1"
+    export HOME
+    mkdir -p "$HOME/.config/incoming/preset"
+    cat > "$HOME/.config/incoming/settings.json" <<'EOF'
+{"src_dir_path":"","dst_dir_path":"","default_preset_path":".config/incoming/preset/preset.json",
+"logging":{"create_log_dst_dir_toggle":true,"log_filename":"incoming.log","custom_log_file_path":""}}
+EOF
+    cat > "$HOME/.config/incoming/preset/preset.json" <<'EOF'
+{"process_hidden_files_toggle":true,
+"video_process":{"video_process_toggle":true,"HandBrake_presets_path":".config/incoming/handbrake_preset.json","output_video_ext":".mp4"},
+"image_process":{"image_process_toggle":true,"output_ext":".jpg","output_quality":85}}
+EOF
+    echo '{}' > "$HOME/.config/incoming/handbrake_preset.json"
+}
+
+run() { "$BIN" "$@" </dev/null >"$WORK/stdout" 2>"$WORK/stderr"; }
+
+# --- tests ------------------------------------------------------------------
+echo "copy keeps structure and content"
+new_home copy
+T="$WORK/copy"; mkdir -p "$T/in/a/b"
+echo hello > "$T/in/a/b/note.txt"
+head -c 3000000 /dev/urandom > "$T/in/blob.bin"
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "nested file copied" 'cmp -s "$T/in/a/b/note.txt" "$T/out/a/b/note.txt"'
+check "large file copied" 'cmp -s "$T/in/blob.bin" "$T/out/blob.bin"'
+check "no partial files left" '[ -z "$(find "$T/out" -name ".ic-partial-*")" ]'
+
+echo "images that map to the same name do not overwrite each other"
+new_home collide
+T="$WORK/collide"; mkdir -p "$T/in"
+echo png > "$T/in/photo.png"; echo jpg > "$T/in/photo.jpg"
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "both outputs exist" '[ -f "$T/out/photo.jpg" ] && [ -f "$T/out/photo (1).jpg" ]'
+check "contents differ" '! cmp -s "$T/out/photo.jpg" "$T/out/photo (1).jpg"'
+
+echo "failed conversion: non-zero exit, no partial output, source kept with --unlink"
+new_home broken
+T="$WORK/broken"; mkdir -p "$T/in"
+echo x > "$T/in/broken.png"; echo ok > "$T/in/fine.png"
+run --unlink -i "$T/in" -o "$T/out"; status=$?
+check "exit status 1" '[ $status -eq 1 ]'
+check "no output for failed file" '[ ! -e "$T/out/broken.jpg" ]'
+check "no partial files left" '[ -z "$(find "$T/out" -name ".ic-partial-*")" ]'
+check "failed source kept" '[ -f "$T/in/broken.png" ]'
+check "converted source unlinked" '[ ! -e "$T/in/fine.png" ]'
+
+echo "zip contents are extracted and processed in the same run, without prompts"
+new_home zip
+T="$WORK/zip"; mkdir -p "$T/in" "$T/pack"
+echo a > "$T/pack/one.png"; echo b > "$T/pack/two.txt"
+(cd "$T/pack" && zip -q "$T/in/pack.zip" one.png two.txt)
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "image inside zip converted" '[ -f "$T/out/pack_zip/one.jpg" ]'
+check "file inside zip copied" '[ -f "$T/out/pack_zip/two.txt" ]'
+# Second run: extraction target exists. stdin stays open, so a prompt would hang.
+sleep 20 | { "$BIN" -i "$T/in" -o "$T/out2" >/dev/null 2>&1; echo $? > "$T/rc"; } &
+waited=0
+while [ ! -f "$T/rc" ] && [ $waited -lt 15 ]; do sleep 1; waited=$((waited + 1)); done
+check "re-extraction does not hang" '[ -f "$T/rc" ] && [ "$(cat "$T/rc")" = 0 ]'
+
+echo "7z is called with -o<dir>"
+new_home sevenz
+T="$WORK/sevenz"; mkdir -p "$T/in" "$T/pack"
+echo c > "$T/pack/three.txt"
+(cd "$T/pack" && zip -q "$T/in/pack.7z" three.txt)
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "7z contents extracted next to archive" '[ -f "$T/in/pack_7z/three.txt" ]'
+check "7z contents processed" '[ -f "$T/out/pack_7z/three.txt" ]'
+
+echo "video goes through HandBrake to .mp4"
+new_home video
+T="$WORK/video"; mkdir -p "$T/in"
+echo v > "$T/in/clip.mov"
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "mp4 written" '[ -f "$T/out/clip.mp4" ]'
+
+echo "relative single-file source"
+new_home single
+T="$WORK/single"; mkdir -p "$T"
+echo s > "$T/solo.txt"
+(cd "$T" && "$BIN" -i solo.txt -o out </dev/null >/dev/null 2>&1); status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "file copied" '[ -f "$T/out/solo.txt" ]'
+
+echo "destination inside source is not scanned again"
+new_home nested
+T="$WORK/nested"; mkdir -p "$T/in"
+echo n > "$T/in/n.txt"
+run -i "$T/in" -o "$T/in/out"
+run -i "$T/in" -o "$T/in/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "no out/out" '[ ! -e "$T/in/out/out" ]'
+
+echo "--unlink removes processed sources and empty directories"
+new_home unlink
+T="$WORK/unlink"; mkdir -p "$T/in/sub"
+echo u > "$T/in/sub/u.txt"
+run --unlink -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "source removed" '[ ! -e "$T/in/sub/u.txt" ]'
+check "empty dir removed" '[ ! -e "$T/in/sub" ]'
+check "source root kept" '[ -d "$T/in" ]'
+
+echo "--dummy writes placeholders only"
+new_home dummy
+T="$WORK/dummy"; mkdir -p "$T/in"
+echo d > "$T/in/d.png"
+run --dummy -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "placeholder written" '[ "$(cat "$T/out/d.png")" = "ic-dummy" ]'
+
+echo
+echo "passed: $PASS, failed: $FAIL"
+[ "$FAIL" -eq 0 ]

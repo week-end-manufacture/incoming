@@ -32,11 +32,23 @@ cp "$FAKEBIN/magick" "$FAKEBIN/convert"
 
 # HandBrakeCLI -i SRC -o OUT --preset-import-file PRESET
 # Arguments are recorded in $WORK/handbrake.args for the checks below.
+# Each run also records how many fake HandBrake processes were running at
+# once in $WORK/handbrake.concurrency. HB_SLEEP keeps a job busy; a source
+# named broken* fails after writing a partial output.
 cat > "$FAKEBIN/HandBrakeCLI" <<EOF
 #!/bin/sh
 echo "\$*" >> "$WORK/handbrake.args"
+running="$WORK/hb-running"
+mkdir -p "\$running"
+: > "\$running/\$\$"
+ls "\$running" | wc -l | tr -d ' ' >> "$WORK/handbrake.concurrency"
+[ -n "\${HB_SLEEP:-}" ] && sleep "\$HB_SLEEP"
+case "\${2##*/}" in
+broken*) echo "Encoding: task 1 of 1, 50.00 %"; printf partial > "\$4"; rm -f "\$running/\$\$"; exit 1 ;;
+esac
 cp "\$2" "\$4"
 echo "Encoding: task 1 of 1, 100.00 %"
+rm -f "\$running/\$\$"
 EOF
 
 # 7z x -y -aoa -bd -oDIR ARCHIVE : the destination must come as -oDIR.
@@ -156,6 +168,102 @@ rm -f "$WORK/handbrake.args"
 run -i "$T/in" -o "$T/out2"
 check "HandBrake_hw_decoding false turns it off" \
     '[ -f "$WORK/handbrake.args" ] && ! grep -q -- "--enable-hw-decoding" "$WORK/handbrake.args"'
+
+# --- concurrent video encoding ---------------------------------------------
+max_concurrency() { sort -n "$WORK/handbrake.concurrency" | tail -1; }
+reset_handbrake_log() { rm -rf "$WORK/handbrake.args" "$WORK/handbrake.concurrency" "$WORK/hb-running"; }
+set_parallel() {
+    sed "s/\"video_process\":{/\"video_process\":{\"parallel_encoding\":{$1},/" \
+        "$HOME/.config/incoming/preset/preset.json" > "$WORK/preset.tmp" &&
+        mv "$WORK/preset.tmp" "$HOME/.config/incoming/preset/preset.json"
+}
+make_videos() {
+    mkdir -p "$1"
+    for name in $2; do echo "$name" > "$1/$name"; done
+}
+run_slow() {
+    HB_SLEEP=$1; export HB_SLEEP; shift
+    run "$@"; slow_status=$?
+    unset HB_SLEEP
+    return $slow_status
+}
+log_has() { grep -q -- "$1" "$HOME/.config/log/incoming.log"; }
+
+echo "--video_jobs runs videos concurrently up to the limit"
+new_home parallel
+T="$WORK/parallel"; make_videos "$T/in" "a.mov b.mov c.mov d.mov e.mov"
+reset_handbrake_log
+run_slow 0.4 -i "$T/in" -o "$T/out" -j 2; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "all five converted" '[ "$(ls "$T/out" | grep -c "\.mp4$")" -eq 5 ]'
+check "content kept" 'cmp -s "$T/in/c.mov" "$T/out/c.mp4"'
+check "two jobs ran at once" '[ "$(max_concurrency)" -eq 2 ]'
+check "job count logged" 'log_has "Video jobs: 2 (fixed 2)"'
+check "only final outputs left" '[ "$(ls -A "$T/out" | wc -l | tr -d " ")" -eq 5 ]'
+
+echo "a failed video in a concurrent run is reported and cleaned up"
+new_home parallelfail
+T="$WORK/parallelfail"; make_videos "$T/in" "a.mov broken.mov c.mov d.mov"
+reset_handbrake_log
+run_slow 0.2 -i "$T/in" -o "$T/out" -j 3; status=$?
+check "exit status 1" '[ $status -eq 1 ]'
+check "good videos converted" '[ -f "$T/out/a.mp4" ] && [ -f "$T/out/c.mp4" ] && [ -f "$T/out/d.mp4" ]'
+check "no output for failed video" '[ ! -e "$T/out/broken.mp4" ]'
+check "only the three outputs remain" '[ "$(ls -A "$T/out" | wc -l | tr -d " ")" -eq 3 ]'
+check "at most three at once" '[ "$(max_concurrency)" -le 3 ]'
+
+echo "--unlink removes sources of concurrently converted videos"
+new_home parallelunlink
+T="$WORK/parallelunlink"; make_videos "$T/in" "a.mov b.mov c.mov"
+reset_handbrake_log
+run -i "$T/in" -o "$T/out" -j 2 -u; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "sources removed" '[ ! -e "$T/in/a.mov" ] && [ ! -e "$T/in/c.mov" ]'
+
+echo "preset fixed mode and max_jobs"
+new_home parallelpreset
+set_parallel '"mode":"fixed","jobs":4,"max_jobs":3'
+T="$WORK/parallelpreset"; make_videos "$T/in" "a.mov b.mov c.mov d.mov e.mov f.mov"
+reset_handbrake_log
+run_slow 0.4 -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "max_jobs caps fixed jobs" 'log_has "Video jobs: 3 (fixed 4)"'
+check "never more than three at once" '[ "$(max_concurrency)" -le 3 ]'
+
+echo "off mode and job count limited by number of videos"
+new_home paralleloff
+set_parallel '"mode":"off","jobs":4'
+T="$WORK/paralleloff"; make_videos "$T/in" "a.mov b.mov"
+reset_handbrake_log
+run_slow 0.2 -i "$T/in" -o "$T/out"
+check "off runs one job" 'log_has "Video jobs: 1 (off)"'
+check "one at a time" '[ "$(max_concurrency)" -eq 1 ]'
+reset_handbrake_log
+run -i "$T/in" -o "$T/out2" -j 8
+check "jobs limited to video count" 'log_has "Video jobs: 2 (fixed 8)"'
+
+echo "auto runs one job unless the encoder is VideoToolbox"
+new_home parallelauto
+T="$WORK/parallelauto"; make_videos "$T/in" "a.mov b.mov c.mov"
+reset_handbrake_log
+run -i "$T/in" -o "$T/out"
+check "unknown encoder: one job" \
+    'log_has "Video jobs: 1 (auto: encoder .unknown. is not VideoToolbox"'
+echo '{"PresetList":[{"VideoEncoder":"vt_h265"}]}' > "$HOME/.config/incoming/handbrake_preset.json"
+set_parallel '"mode":"auto","encode_engines":2,"jobs_per_engine":2'
+reset_handbrake_log
+run -i "$T/in" -o "$T/out2"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "VideoToolbox encoder: engines x jobs_per_engine" \
+    'log_has "2 encode engines x 2 per engine"'
+
+echo "invalid --video_jobs is rejected"
+new_home parallelbad
+T="$WORK/parallelbad"; make_videos "$T/in" "a.mov"
+run -i "$T/in" -o "$T/out" -j 0; status=$?
+check "zero rejected" '[ $status -eq 2 ]'
+run -i "$T/in" -o "$T/out" -j many; status=$?
+check "non-number rejected" '[ $status -eq 2 ]'
 
 echo "relative single-file source"
 new_home single

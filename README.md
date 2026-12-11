@@ -330,6 +330,11 @@ incoming [options]
 Command-line values for `-i`, `-o`, and `-p` take precedence over the
 configuration file.
 
+When a run starts in a terminal at least 80 columns wide, incoming shows its
+icon and name as a banner. The icon uses 24-bit color when `COLORTERM` is
+`truecolor` or `24bit`, and 256 colors otherwise. Set `NO_COLOR=1` for a
+monochrome outline. Piped or redirected output gets the plain version line.
+
 ### Basic Processing
 
 ```sh

@@ -70,6 +70,7 @@ typedef struct {
     char output_video_ext[32];
     int image_enabled;
     int video_enabled;
+    int archive_enabled;
     int output_quality;
     int remove_all_exif;
     int remove_gps_exif;
@@ -393,6 +394,8 @@ static Kind classify(const char *extension, const Config *config)
 {
     if (extension_in_list(extension, config->video_ext)) return KIND_VIDEO;
     if (extension_in_list(extension, config->image_ext)) return KIND_IMAGE;
+    /* With archive processing off, archives are ordinary files and are copied as they are. */
+    if (!config->archive_enabled) return KIND_OTHER;
     if (strcasecmp(extension, ".zip") == 0 || strcasecmp(extension, ".rar") == 0 ||
         strcasecmp(extension, ".7z") == 0) return KIND_ARCHIVE;
     return KIND_OTHER;
@@ -749,6 +752,20 @@ static int setting_bool(const char *json, const char *key, int fallback)
     while (*value == ' ' || *value == '\t' || *value == '\r' || *value == '\n') value++;
     if (strncmp(value, "true", 4) == 0) return 1;
     if (strncmp(value, "false", 5) == 0) return 0;
+    /* Common slips such as "false" in quotes, False or 0 are accepted with a warning. */
+    {
+        const char *word = value + (*value == '"');
+        if (strncasecmp(word, "true", 4) == 0 || *word == '1') {
+            log_message("WARNING", "Setting '%s' should be JSON true; treating it as true", key);
+            return 1;
+        }
+        if (strncasecmp(word, "false", 5) == 0 || *word == '0') {
+            log_message("WARNING", "Setting '%s' should be JSON false; treating it as false", key);
+            return 0;
+        }
+    }
+    log_message("WARNING", "Setting '%s' is not true or false; using %s",
+                key, fallback ? "true" : "false");
     return fallback;
 }
 
@@ -849,6 +866,7 @@ static int apply_preset_file(Config *config, const char *path)
     }
     config->image_enabled = setting_bool(preset, "image_process_toggle", config->image_enabled);
     config->video_enabled = setting_bool(preset, "video_process_toggle", config->video_enabled);
+    config->archive_enabled = setting_bool(preset, "archive_process_toggle", config->archive_enabled);
     config->process_hidden = setting_bool(preset, "process_hidden_files_toggle", config->process_hidden);
     config->remove_all_exif = setting_bool(preset, "remove_all_exif_data", config->remove_all_exif);
     config->remove_gps_exif = setting_bool(preset, "remove_only_gps_exif_data", config->remove_gps_exif);
@@ -904,6 +922,7 @@ static int load_config(Config *config)
     }
     config->image_enabled = 1;
     config->video_enabled = 1;
+    config->archive_enabled = 1;
     config->handbrake_hw_decode = 1;
     snprintf(config->video_parallel_mode, sizeof(config->video_parallel_mode), "auto");
     config->video_jobs = 2;
@@ -1787,7 +1806,7 @@ static void build_item_list(const Config *config, const char *source_parent,
             if (stat(config->src_dir, &info) == 0) list->items[0].incoming_size = info.st_size;
         }
     }
-    if (!extract) return;
+    if (!extract || !config->archive_enabled) return;
     for (i = 0; i < list->count && !terminate_requested; i++) {
         char directory[MAX_PATH_LEN];
         if (list->items[i].kind != KIND_ARCHIVE) continue;
@@ -1933,12 +1952,16 @@ static void print_process_start(const Config *config)
            "\n\t\t==> %s (with ImageMagick quality = %d)"
            "\n\t- video process: %s"
            "\n\t\t%s"
-           "\n\t\t==> %s (with incoming and preset [%s])\n\n",
+           "\n\t\t==> %s (with incoming and preset [%s])"
+           "\n\t- archive process: %s"
+           "\n\t\t.zip,.rar,.7z ==> %s\n\n",
            config->src_dir, config->dst_dir, config->default_preset,
            config->image_enabled ? "True" : "False", config->image_ext,
            config->output_image_ext, config->output_quality,
            config->video_enabled ? "True" : "False", config->video_ext,
-           config->output_video_ext, config->handbrake_preset);
+           config->output_video_ext, config->handbrake_preset,
+           config->archive_enabled ? "True" : "False",
+           config->archive_enabled ? "extracted to <name>_<type>" : "copied as they are");
 }
 
 static void print_result(off_t incoming, off_t outgoing)

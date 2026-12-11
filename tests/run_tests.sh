@@ -130,6 +130,55 @@ waited=0
 while [ ! -f "$T/rc" ] && [ $waited -lt 15 ]; do sleep 1; waited=$((waited + 1)); done
 check "re-extraction does not hang" '[ -f "$T/rc" ] && [ "$(cat "$T/rc")" = 0 ]'
 
+echo "archive_process_toggle false copies archives as they are"
+new_home noarchive
+sed 's/"image_process":{/"archive_process":{"archive_process_toggle":false,"compress_after_process":false},"image_process":{/' \
+    "$HOME/.config/incoming/preset/preset.json" > "$WORK/preset.tmp" &&
+    mv "$WORK/preset.tmp" "$HOME/.config/incoming/preset/preset.json"
+T="$WORK/noarchive"; mkdir -p "$T/in" "$T/pack"
+echo a > "$T/pack/one.png"; echo b > "$T/pack/two.txt"
+(cd "$T/pack" && zip -q "$T/in/pack.zip" one.png two.txt && zip -q "$T/in/pack.7z" two.txt)
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "zip copied unchanged" 'cmp -s "$T/in/pack.zip" "$T/out/pack.zip"'
+check "7z copied unchanged" 'cmp -s "$T/in/pack.7z" "$T/out/pack.7z"'
+check "nothing extracted in the source" '[ ! -e "$T/in/pack_zip" ] && [ ! -e "$T/in/pack_7z" ]'
+check "no archive directories in the output" '[ ! -e "$T/out/pack_zip" ] && [ ! -e "$T/out/pack_7z" ]'
+check "toggle shown at start" 'grep -q "archive process: False" "$WORK/stdout"'
+run -i "$T/in/pack.zip" -o "$T/out-single"; status=$?
+check "single archive: exit status 0" '[ $status -eq 0 ]'
+check "single archive copied unchanged" 'cmp -s "$T/in/pack.zip" "$T/out-single/pack.zip"'
+check "single archive not extracted" '[ ! -e "$T/in/pack_zip" ] && [ ! -e "$T/out-single/pack_zip" ]'
+run --unlink -i "$T/in" -o "$T/out-unlink"; status=$?
+check "--unlink: exit status 0" '[ $status -eq 0 ]'
+check "--unlink: copied archive source removed" '[ -f "$T/out-unlink/pack.zip" ] && [ ! -e "$T/in/pack.zip" ]'
+
+echo "archive_process_toggle written as a quoted \"false\" is still honoured"
+new_home quotedfalse
+sed 's/"image_process":{/"archive_process":{"archive_process_toggle":"false"},"image_process":{/' \
+    "$HOME/.config/incoming/preset/preset.json" > "$WORK/preset.tmp" &&
+    mv "$WORK/preset.tmp" "$HOME/.config/incoming/preset/preset.json"
+T="$WORK/quotedfalse"; mkdir -p "$T/in" "$T/pack"
+echo b > "$T/pack/two.txt"
+(cd "$T/pack" && zip -q "$T/in/pack.zip" two.txt)
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "zip copied unchanged" 'cmp -s "$T/in/pack.zip" "$T/out/pack.zip" && [ ! -e "$T/in/pack_zip" ]'
+check "warning logged" 'grep -q "archive_process_toggle.*should be JSON false" "$HOME/.config/log/incoming.log"'
+
+echo "archive_process_toggle true still extracts"
+new_home yesarchive
+sed 's/"image_process":{/"archive_process":{"archive_process_toggle":true},"image_process":{/' \
+    "$HOME/.config/incoming/preset/preset.json" > "$WORK/preset.tmp" &&
+    mv "$WORK/preset.tmp" "$HOME/.config/incoming/preset/preset.json"
+T="$WORK/yesarchive"; mkdir -p "$T/in" "$T/pack"
+echo b > "$T/pack/two.txt"
+(cd "$T/pack" && zip -q "$T/in/pack.zip" two.txt)
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "zip contents processed" '[ -f "$T/out/pack_zip/two.txt" ]'
+check "toggle shown at start" 'grep -q "archive process: True" "$WORK/stdout"'
+
 echo "7z is called with -o<dir>"
 new_home sevenz
 T="$WORK/sevenz"; mkdir -p "$T/in" "$T/pack"

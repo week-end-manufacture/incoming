@@ -74,6 +74,12 @@ converted or copied in the same run (to `<output>/<filename>_zip/...`).
 Extraction never asks for input; files left by an earlier extraction are
 overwritten.
 
+Set `archive_process.archive_process_toggle` to `false` in the preset to turn
+extraction off. Archives are then copied to the output unchanged, like any
+other file, and no `<filename>_<type>` directory is created. Directories left
+in the input by earlier extractions are ordinary directories and are still
+copied; delete them if they are no longer needed.
+
 ### Other Files
 
 Files with unsupported extensions are copied without conversion while
@@ -222,6 +228,7 @@ The C implementation reads these preset keys:
 | --- | --- | --- | --- |
 | `image_process_toggle` | boolean | `true` | Enable image conversion |
 | `video_process_toggle` | boolean | `true` | Enable video conversion |
+| `archive_process.archive_process_toggle` | boolean | `true` | Extract ZIP, RAR and 7z archives; `false` copies them unchanged |
 | `process_hidden_files_toggle` | boolean | `true` | Include files and directories whose names start with `.` |
 | `image_process.output_ext` | string | `.jpg` | Image output extension |
 | `image_process.output_quality` | integer | `85` | ImageMagick output quality from `0` to `100` |

@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-test:
     strategy:
@@ -15,11 +19,53 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - name: Build (warnings are errors)
         working-directory: src
         run: make CFLAGS="-std=c11 -O2 -Wall -Wextra -Wpedantic -Werror"
       - name: Test
         working-directory: src
         run: make test
+
+  sanitizers:
+    # AddressSanitizer (memory errors, leaks) and UndefinedBehaviorSanitizer
+    # run the whole test suite in separate builds: UBSan writes its reports
+    # to files only when it runs on its own. Reports go to files, so one from
+    # a run whose exit status a test expects to be non-zero still fails the job.
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [address, undefined]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build with -fsanitize=${{ matrix.sanitizer }}
+        working-directory: src
+        run: >-
+          make CC=gcc CFLAGS="-std=c11 -O1 -g -fno-omit-frame-pointer
+          -fsanitize=${{ matrix.sanitizer }} -fno-sanitize-recover=all
+          -Wall -Wextra -Wpedantic -Werror"
+      - name: Test under the sanitizer
+        working-directory: src
+        env:
+          ASAN_OPTIONS: log_path=${{ runner.temp }}/sanitizer:detect_leaks=1
+          UBSAN_OPTIONS: log_path=${{ runner.temp }}/sanitizer:print_stacktrace=1
+        run: make test
+      - name: Fail on sanitizer reports
+        if: always()
+        run: |
+          found=0
+          for report in "$RUNNER_TEMP"/sanitizer.*; do
+            [ -e "$report" ] || continue
+            found=1
+            echo "::error::Sanitizer report: $report"
+            cat "$report"
+          done
+          exit "$found"

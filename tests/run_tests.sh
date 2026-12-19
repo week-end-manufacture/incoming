@@ -647,6 +647,68 @@ run --dummy -i "$T/in" -o "$T/out"; status=$?
 check "exit status 0" '[ $status -eq 0 ]'
 check "placeholder written" '[ "$(cat "$T/out/d.png")" = "ic-dummy" ]'
 
+echo "--dry-run shows the plan and changes nothing"
+new_home dryrun
+T="$WORK/dryrun"; mkdir -p "$T/in/sub" "$T/taken"
+echo p > "$T/in/p.png"; echo v > "$T/in/sub/v.mov"; echo n > "$T/in/n.txt"
+mkdir -p "$T/zipsrc"; echo z > "$T/zipsrc/z.txt"
+(cd "$T/zipsrc" && zip -q "$T/in/pack.zip" z.txt)
+before=$(cd "$T/in" && find . | sort)
+: > "$MAGICK_ARGS"; rm -f "$WORK/handbrake.args"
+run -n -u -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "destination not created" '[ ! -e "$T/out" ]'
+check "sources untouched" '[ "$(cd "$T/in" && find . | sort)" = "$before" ]'
+check "no converter run" '[ ! -s "$MAGICK_ARGS" ] && [ ! -s "$WORK/handbrake.args" ]'
+check "image plan shown" 'grep -q "convert  $T/in/p.png" "$WORK/stdout" && grep -q -- "-> $T/out/p.jpg" "$WORK/stdout"'
+check "video plan shown" 'grep -q -- "-> $T/out/sub/v.mp4" "$WORK/stdout"'
+check "copy plan shown" 'grep -q "copy     $T/in/n.txt" "$WORK/stdout"'
+check "summary shown" 'grep -q "2 to convert, 1 to extract, 1 to copy, 0 skipped" "$WORK/stdout"'
+check "unlink note shown" 'grep -q "With --unlink" "$WORK/stdout"'
+check "no report written" '[ -z "$(ls "$HOME/.config/log" | grep "^report_")" ]'
+check "plan logged" 'grep -q "Dry run: copy" "$HOME/.config/log/incoming.log"'
+echo old > "$T/taken/n.txt"
+run --dry-run -i "$T/in/n.txt" -o "$T/taken"; status=$?
+check "single file: exit status 0" '[ $status -eq 0 ]'
+check "planned name avoids an existing file" 'grep -q -- "-> $T/taken/n (1).txt" "$WORK/stdout"'
+check "existing file untouched" '[ "$(cat "$T/taken/n.txt")" = old ] && [ ! -e "$T/taken/n (1).txt" ]'
+
+echo "no output given: writes to [IC]<input> next to the input"
+new_home nooutput
+T="$WORK/nooutput"; mkdir -p "$T/in"; echo q > "$T/in/q.txt"
+run -i "$T/in"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "output next to the input" '[ "$(cat "$T/[IC]in/q.txt")" = q ]'
+run; status=$?
+check "no input: exit status 2" '[ $status -eq 2 ]'
+check "no input: says what to do" 'grep -q "No input given" "$WORK/stderr" "$WORK/stdout"'
+
+echo "the log rotates and old reports are pruned"
+new_home logs
+T="$WORK/logs"; mkdir -p "$T/in" "$HOME/.config/log"
+echo l > "$T/in/l.txt"
+dd if=/dev/zero of="$HOME/.config/log/incoming.log" bs=1048576 count=11 2>/dev/null
+echo "older" > "$HOME/.config/log/incoming.log.1"
+i=0
+while [ $i -lt 105 ]; do
+    : > "$HOME/.config/log/report_20200101_000$(printf %03d $i).txt"; i=$((i + 1))
+done
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "big log moved aside" '[ "$(wc -c < "$HOME/.config/log/incoming.log.1" | tr -d " ")" -ge 11534336 ]'
+check "older rotated log kept" '[ "$(cat "$HOME/.config/log/incoming.log.2")" = older ]'
+check "new log started small" '[ "$(wc -c < "$HOME/.config/log/incoming.log" | tr -d " ")" -lt 1048576 ]'
+check "100 reports kept" '[ "$(ls "$HOME/.config/log" | grep -c "^report_")" -eq 100 ]'
+check "oldest reports removed" '[ ! -e "$HOME/.config/log/report_20200101_000000.txt" ] && [ ! -e "$HOME/.config/log/report_20200101_000005.txt" ]'
+check "newest old report kept" '[ -e "$HOME/.config/log/report_20200101_000104.txt" ]'
+check "log location shown" 'grep -q "log:       \[$HOME/.config/log/incoming.log\]" "$WORK/stdout"'
+new_home logmode
+T="$WORK/logmode"; mkdir -p "$T/in"; echo m > "$T/in/m.txt"
+run -i "$T/in" -o "$T/out"; run -i "$T/in" -o "$T/out2"; status=$?
+check "new log readable by owner only" 'ls -l "$HOME/.config/log/incoming.log" | grep -q "^-rw-------"'
+check "reports readable by owner only" '[ -z "$(ls -l "$HOME/.config/log" | grep "report_" | grep -v "^-rw-------")" ]'
+check "two runs in one second keep both reports" '[ "$(ls "$HOME/.config/log" | grep -c "^report_")" -eq 2 ]'
+
 echo
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" -eq 0 ]

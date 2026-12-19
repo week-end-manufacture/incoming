@@ -29,6 +29,13 @@ cat > "$FAKEBIN/magick" <<'EOF'
 name=${0##*/}
 [ "$name" = magick ] && [ -n "${FAKE_NO_MAGICK:-}" ] && exit 127
 echo "$name $*" >> "${MAGICK_ARGS:-/dev/null}"
+# MAGICK_SLEEP keeps each conversion busy; how many run at once is appended
+# to $MAGICK_RUNNING.count.
+if [ -n "${MAGICK_SLEEP:-}" ]; then
+    mkdir -p "$MAGICK_RUNNING"; : > "$MAGICK_RUNNING/$$"
+    ls "$MAGICK_RUNNING" | wc -l | tr -d ' ' >> "$MAGICK_RUNNING.count"
+    sleep "$MAGICK_SLEEP"; rm -f "$MAGICK_RUNNING/$$"
+fi
 src=
 for arg; do case "$arg" in *:*) src=$arg; break ;; esac; done
 [ -n "$src" ] || { echo "no decoder prefix" >&2; exit 2; }
@@ -578,6 +585,59 @@ if ! command -v exiftool >/dev/null 2>&1; then
     check "without exiftool: all EXIF removed instead" 'grep -q -- "+profile !icc,\*" "$MAGICK_ARGS"'
     check "without exiftool: warning" 'grep -q "needs exiftool" "$WORK/stderr"'
 fi
+
+echo "images convert in parallel"
+new_home imagepool
+T="$WORK/imagepool"; mkdir -p "$T/in/sub"
+for n in 1 2 3 4 5; do echo "p$n" > "$T/in/p$n.png"; done
+echo s > "$T/in/sub/s.png"; echo x > "$T/in/broken.png"
+MAGICK_RUNNING="$T/running"; export MAGICK_RUNNING
+(MAGICK_SLEEP=1; export MAGICK_SLEEP; run -u -J 3 -i "$T/in" -o "$T/out"); status=$?
+check "exit status 1 (one broken image)" '[ $status -eq 1 ]'
+check "up to three at once" '[ "$(sort -n "$T/running.count" | tail -1)" -eq 3 ]'
+check "every image converted" '[ "$(find "$T/out" -name "*.jpg" | wc -l | tr -d " ")" -eq 6 ]'
+check "contents kept apart" '[ "$(cat "$T/out/p4.jpg")" = p4 ] && [ "$(cat "$T/out/sub/s.jpg")" = s ]'
+check "converted sources removed" '[ ! -e "$T/in/p1.png" ] && [ ! -e "$T/in/sub/s.png" ]'
+check "broken source kept" '[ -f "$T/in/broken.png" ]'
+check "no partial files left" '[ -z "$(find "$T/out" -name ".ic-partial-*")" ]'
+check "job count logged" 'grep -q "Image jobs: 3 (fixed 3)" "$WORK/stderr"'
+rm -f "$T/running.count"
+for n in 1 2 3; do echo "q$n" > "$T/in/q$n.png"; done
+(MAGICK_SLEEP=1; export MAGICK_SLEEP; run -J 1 -i "$T/in" -o "$T/out-one"); status=$?
+check "-J 1 converts one at a time" '[ "$(sort -n "$T/running.count" | tail -1)" -eq 1 ]'
+run -J 0 -i "$T/in" -o "$T/out-bad"; status=$?
+check "invalid --image_jobs rejected" '[ $status -eq 2 ]'
+
+echo "an interrupted parallel run stops its workers and leaves no partial files"
+new_home imageterm
+T="$WORK/imageterm"; mkdir -p "$T/in"
+for n in 1 2 3 4; do echo "t$n" > "$T/in/t$n.png"; done
+MAGICK_RUNNING="$T/running"; export MAGICK_RUNNING
+MAGICK_SLEEP=5; export MAGICK_SLEEP
+"$BIN" -J 4 -i "$T/in" -o "$T/out" </dev/null >/dev/null 2>"$WORK/stderr" &
+pid=$!
+waited=0
+while [ ! -s "$T/running.count" ] && [ $waited -lt 50 ]; do sleep 0.1; waited=$((waited + 1)); done
+sleep 0.5
+kill -TERM $pid; wait $pid; status=$?
+unset MAGICK_SLEEP
+check "exit status 143" '[ $status -eq 143 ]'
+check "no partial files left" '[ -z "$(find "$T/out" -name ".ic-partial-*")" ]'
+check "nothing half-written under a final name" '[ -z "$(find "$T/out" -name "*.jpg")" ]'
+check "sources kept" '[ "$(ls "$T/in" | wc -l | tr -d " ")" -eq 4 ]'
+
+echo "--unlink moves plain files on the same volume instead of copying"
+new_home move
+T="$WORK/move"; mkdir -p "$T/in/sub" "$T/out"
+echo m > "$T/in/sub/m.txt"; echo taken > "$T/out/n.txt"; echo n > "$T/in/n.txt"
+inode=$(ls -i "$T/in/sub/m.txt" | awk '{print $1}')
+run -u -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "same file moved, not copied" '[ "$(ls -i "$T/out/sub/m.txt" | awk "{print \$1}")" = "$inode" ]'
+check "source gone" '[ ! -e "$T/in/sub/m.txt" ]'
+check "move reported" 'grep -q "Moved: $T/in/sub/m.txt" "$WORK/stdout"'
+check "existing file not replaced by a move" '[ "$(cat "$T/out/n.txt")" = taken ] && [ "$(cat "$T/out/n (1).txt")" = n ]'
+check "no unlink error" '! grep -q "Unable to unlink" "$WORK/stderr"'
 
 echo "--dummy writes placeholders only"
 new_home dummy

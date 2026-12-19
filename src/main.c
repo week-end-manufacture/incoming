@@ -744,162 +744,451 @@ static void scan_directory(const char *source, const char *destination,
     path_stack_free(&pending);
 }
 
-static int setting_string_in_range(const char *json, const char *limit,
-                                   const char *key, char *out, size_t out_size)
-{
-    char pattern[128];
+/* ---- configuration files: a small, strict JSON reader -------------------- */
+
+typedef enum { JSON_NULL, JSON_BOOL, JSON_NUMBER, JSON_STRING, JSON_ARRAY, JSON_OBJECT } JsonType;
+
+typedef struct JsonValue {
+    JsonType type;
+    char *key;                /* member name, inside an object */
+    char *string;             /* JSON_STRING, decoded to UTF-8 */
+    double number;
+    int boolean;
+    struct JsonValue *child;  /* first element or member */
+    struct JsonValue *next;   /* next sibling */
+} JsonValue;
+
+#define JSON_MAX_DEPTH 64
+
+typedef struct {
     const char *start;
-    const char *end;
-    int written;
-    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-    start = strstr(json, pattern);
-    if (start == NULL || (limit != NULL && start >= limit)) return -1;
-    start = strchr(start + strlen(pattern), ':');
-    if (start == NULL || (limit != NULL && start >= limit)) return -1;
-    start = strchr(start, '"');
-    if (start == NULL || (limit != NULL && start >= limit)) return -1;
-    end = strchr(start + 1, '"');
-    if (end == NULL || (limit != NULL && end >= limit)) return -1;
-    written = snprintf(out, out_size, "%.*s", (int)(end - start - 1), start + 1);
-    return written >= 0 && (size_t)written < out_size ? 0 : -1;
-}
-
-static int setting_string(const char *json, const char *key, char *out, size_t out_size)
-{
-    return setting_string_in_range(json, NULL, key, out, out_size);
-}
-
-static int setting_string_in_object(const char *json, const char *object_key,
-                                   const char *key, char *out, size_t out_size)
-{
-    char pattern[128];
-    const char *object;
-    const char *open;
     const char *cursor;
-    const char *close = NULL;
-    int depth = 0;
-    int in_string = 0;
-    int escaped = 0;
+    const char *error;
+} JsonParser;
 
-    snprintf(pattern, sizeof(pattern), "\"%s\"", object_key);
-    object = strstr(json, pattern);
-    if (object == NULL) return -1;
-    open = strchr(object + strlen(pattern), '{');
-    if (open == NULL) return -1;
-
-    for (cursor = open; *cursor != '\0'; cursor++) {
-        if (in_string) {
-            if (escaped) {
-                escaped = 0;
-            } else if (*cursor == '\\') {
-                escaped = 1;
-            } else if (*cursor == '"') {
-                in_string = 0;
-            }
-        } else if (*cursor == '"') {
-            in_string = 1;
-        } else if (*cursor == '{') {
-            depth++;
-        } else if (*cursor == '}' && --depth == 0) {
-            close = cursor;
-            break;
-        }
+static void json_free(JsonValue *value)
+{
+    while (value != NULL) {
+        JsonValue *next = value->next;
+        json_free(value->child);
+        free(value->key);
+        free(value->string);
+        free(value);
+        value = next;
     }
-    if (close == NULL) return -1;
-    return setting_string_in_range(open, close, key, out, out_size);
 }
 
-static int setting_int_in_object(const char *json, const char *object_key,
-                                 const char *key, int *out)
+static JsonValue *json_new(JsonType type)
 {
-    char pattern[128];
-    const char *object;
-    const char *open;
-    const char *cursor;
-    const char *close = NULL;
-    const char *value;
-    char *end;
-    long parsed;
-    int depth = 0;
-    int in_string = 0;
-    int escaped = 0;
-
-    snprintf(pattern, sizeof(pattern), "\"%s\"", object_key);
-    object = strstr(json, pattern);
-    if (object == NULL) return 1;
-    open = strchr(object + strlen(pattern), '{');
-    if (open == NULL) return -1;
-
-    for (cursor = open; *cursor != '\0'; cursor++) {
-        if (in_string) {
-            if (escaped) {
-                escaped = 0;
-            } else if (*cursor == '\\') {
-                escaped = 1;
-            } else if (*cursor == '"') {
-                in_string = 0;
-            }
-        } else if (*cursor == '"') {
-            in_string = 1;
-        } else if (*cursor == '{') {
-            depth++;
-        } else if (*cursor == '}' && --depth == 0) {
-            close = cursor;
-            break;
-        }
+    JsonValue *value = calloc(1, sizeof(*value));
+    if (value == NULL) {
+        perror("calloc");
+        exit(EXIT_FAILURE);
     }
-    if (close == NULL) return -1;
+    value->type = type;
+    return value;
+}
 
-    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-    value = strstr(open, pattern);
-    if (value == NULL || value >= close) return 1;
-    value = strchr(value + strlen(pattern), ':');
-    if (value == NULL || value >= close) return -1;
-    value++;
-    while (value < close && (*value == ' ' || *value == '\t' ||
-                             *value == '\r' || *value == '\n')) {
-        value++;
+static void json_skip_space(JsonParser *parser)
+{
+    while (*parser->cursor == ' ' || *parser->cursor == '\t' ||
+           *parser->cursor == '\r' || *parser->cursor == '\n') {
+        parser->cursor++;
     }
-    if (value >= close || *value < '0' || *value > '9') return -1;
+}
 
-    errno = 0;
-    parsed = strtol(value, &end, 10);
-    if (errno == ERANGE || parsed > 100) return -1;
-    while (end < close && (*end == ' ' || *end == '\t' ||
-                           *end == '\r' || *end == '\n')) {
-        end++;
+static int json_fail(JsonParser *parser, const char *message)
+{
+    if (parser->error == NULL) parser->error = message;
+    return -1;
+}
+
+static int json_hex4(const char *text, unsigned int *out)
+{
+    int i;
+    *out = 0;
+    for (i = 0; i < 4; i++) {
+        char c = text[i];
+        *out <<= 4;
+        if (c >= '0' && c <= '9') *out |= (unsigned int)(c - '0');
+        else if (c >= 'a' && c <= 'f') *out |= (unsigned int)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') *out |= (unsigned int)(c - 'A' + 10);
+        else return -1;
     }
-    if (end > close || (*end != ',' && *end != '}')) return -1;
-
-    *out = (int)parsed;
     return 0;
 }
 
-static int setting_bool(const char *json, const char *key, int fallback)
+/* Parse a string at the cursor (which is on the opening quote). */
+static int json_parse_string(JsonParser *parser, char **out)
 {
-    char pattern[128];
-    const char *start;
-    const char *value;
-    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
-    start = strstr(json, pattern);
-    if (start == NULL) return fallback;
-    start = strchr(start + strlen(pattern), ':');
-    if (start == NULL) return fallback;
-    value = start + 1;
-    while (*value == ' ' || *value == '\t' || *value == '\r' || *value == '\n') value++;
-    if (strncmp(value, "true", 4) == 0) return 1;
-    if (strncmp(value, "false", 5) == 0) return 0;
+    const char *cursor = parser->cursor + 1;
+    size_t capacity = 32;
+    size_t length = 0;
+    char *buffer = malloc(capacity);
+
+    if (buffer == NULL) {
+        perror("malloc");
+        exit(EXIT_FAILURE);
+    }
+    for (;;) {
+        unsigned char c = (unsigned char)*cursor;
+        unsigned int code;
+        char encoded[4];
+        size_t encoded_length = 1;
+
+        if (c == '"') break;
+        if (c == '\0') {
+            free(buffer);
+            return json_fail(parser, "unterminated string");
+        }
+        if (c < 0x20) {
+            parser->cursor = cursor;
+            free(buffer);
+            return json_fail(parser, "control character in string");
+        }
+        if (c != '\\') {
+            encoded[0] = (char)c;
+            cursor++;
+        } else {
+            cursor++;
+            switch (*cursor) {
+            case '"': encoded[0] = '"'; break;
+            case '\\': encoded[0] = '\\'; break;
+            case '/': encoded[0] = '/'; break;
+            case 'b': encoded[0] = '\b'; break;
+            case 'f': encoded[0] = '\f'; break;
+            case 'n': encoded[0] = '\n'; break;
+            case 'r': encoded[0] = '\r'; break;
+            case 't': encoded[0] = '\t'; break;
+            case 'u':
+                if (json_hex4(cursor + 1, &code) != 0) {
+                    parser->cursor = cursor;
+                    free(buffer);
+                    return json_fail(parser, "bad \\u escape");
+                }
+                cursor += 4;
+                if (code >= 0xD800 && code <= 0xDBFF) {
+                    unsigned int low;
+                    if (cursor[1] != '\\' || cursor[2] != 'u' || json_hex4(cursor + 3, &low) != 0 ||
+                        low < 0xDC00 || low > 0xDFFF) {
+                        parser->cursor = cursor;
+                        free(buffer);
+                        return json_fail(parser, "unpaired surrogate in \\u escape");
+                    }
+                    cursor += 6;
+                    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                } else if (code >= 0xDC00 && code <= 0xDFFF) {
+                    parser->cursor = cursor;
+                    free(buffer);
+                    return json_fail(parser, "unpaired surrogate in \\u escape");
+                }
+                if (code == 0) {
+                    parser->cursor = cursor;
+                    free(buffer);
+                    return json_fail(parser, "\\u0000 is not allowed");
+                }
+                if (code < 0x80) {
+                    encoded[0] = (char)code;
+                } else if (code < 0x800) {
+                    encoded[0] = (char)(0xC0 | (code >> 6));
+                    encoded[1] = (char)(0x80 | (code & 0x3F));
+                    encoded_length = 2;
+                } else if (code < 0x10000) {
+                    encoded[0] = (char)(0xE0 | (code >> 12));
+                    encoded[1] = (char)(0x80 | ((code >> 6) & 0x3F));
+                    encoded[2] = (char)(0x80 | (code & 0x3F));
+                    encoded_length = 3;
+                } else {
+                    encoded[0] = (char)(0xF0 | (code >> 18));
+                    encoded[1] = (char)(0x80 | ((code >> 12) & 0x3F));
+                    encoded[2] = (char)(0x80 | ((code >> 6) & 0x3F));
+                    encoded[3] = (char)(0x80 | (code & 0x3F));
+                    encoded_length = 4;
+                }
+                break;
+            default:
+                parser->cursor = cursor;
+                free(buffer);
+                return json_fail(parser, "bad escape in string");
+            }
+            cursor++;
+        }
+        if (length + encoded_length + 1 > capacity) {
+            char *grown;
+            capacity *= 2;
+            grown = realloc(buffer, capacity);
+            if (grown == NULL) {
+                perror("realloc");
+                exit(EXIT_FAILURE);
+            }
+            buffer = grown;
+        }
+        memcpy(buffer + length, encoded, encoded_length);
+        length += encoded_length;
+    }
+    buffer[length] = '\0';
+    parser->cursor = cursor + 1;
+    *out = buffer;
+    return 0;
+}
+
+static int json_parse_number(JsonParser *parser, double *out)
+{
+    const char *cursor = parser->cursor;
+    char *end;
+
+    if (*cursor == '-') cursor++;
+    if (*cursor == '0') {
+        cursor++;
+    } else if (*cursor >= '1' && *cursor <= '9') {
+        while (*cursor >= '0' && *cursor <= '9') cursor++;
+    } else {
+        return json_fail(parser, "unexpected character");
+    }
+    if (*cursor == '.') {
+        cursor++;
+        if (*cursor < '0' || *cursor > '9') return json_fail(parser, "bad number");
+        while (*cursor >= '0' && *cursor <= '9') cursor++;
+    }
+    if (*cursor == 'e' || *cursor == 'E') {
+        cursor++;
+        if (*cursor == '+' || *cursor == '-') cursor++;
+        if (*cursor < '0' || *cursor > '9') return json_fail(parser, "bad number");
+        while (*cursor >= '0' && *cursor <= '9') cursor++;
+    }
+    errno = 0;
+    *out = strtod(parser->cursor, &end);
+    if (end != cursor) return json_fail(parser, "bad number");
+    parser->cursor = cursor;
+    return 0;
+}
+
+static JsonValue *json_parse_value(JsonParser *parser, int depth)
+{
+    JsonValue *value;
+
+    json_skip_space(parser);
+    if (depth > JSON_MAX_DEPTH) {
+        json_fail(parser, "nested too deeply");
+        return NULL;
+    }
+    switch (*parser->cursor) {
+    case '{':
+    case '[': {
+        char close = *parser->cursor == '{' ? '}' : ']';
+        JsonValue **tail;
+        value = json_new(close == '}' ? JSON_OBJECT : JSON_ARRAY);
+        tail = &value->child;
+        parser->cursor++;
+        json_skip_space(parser);
+        if (*parser->cursor == close) {
+            parser->cursor++;
+            return value;
+        }
+        for (;;) {
+            char *key = NULL;
+            JsonValue *element;
+            json_skip_space(parser);
+            if (close == '}') {
+                if (*parser->cursor != '"' ||
+                    json_parse_string(parser, &key) != 0) {
+                    json_fail(parser, "expected a member name in quotes");
+                    json_free(value);
+                    return NULL;
+                }
+                json_skip_space(parser);
+                if (*parser->cursor != ':') {
+                    free(key);
+                    json_fail(parser, "expected ':' after member name");
+                    json_free(value);
+                    return NULL;
+                }
+                parser->cursor++;
+            }
+            element = json_parse_value(parser, depth + 1);
+            if (element == NULL) {
+                free(key);
+                json_free(value);
+                return NULL;
+            }
+            element->key = key;
+            *tail = element;
+            tail = &element->next;
+            json_skip_space(parser);
+            if (*parser->cursor == ',') {
+                parser->cursor++;
+                continue;
+            }
+            if (*parser->cursor == close) {
+                parser->cursor++;
+                return value;
+            }
+            json_fail(parser, close == '}' ? "expected ',' or '}'" : "expected ',' or ']'");
+            json_free(value);
+            return NULL;
+        }
+    }
+    case '"':
+        value = json_new(JSON_STRING);
+        if (json_parse_string(parser, &value->string) != 0) {
+            json_free(value);
+            return NULL;
+        }
+        return value;
+    case 't':
+    case 'f':
+    case 'n':
+        if (strncmp(parser->cursor, "true", 4) == 0) {
+            value = json_new(JSON_BOOL);
+            value->boolean = 1;
+            parser->cursor += 4;
+        } else if (strncmp(parser->cursor, "false", 5) == 0) {
+            value = json_new(JSON_BOOL);
+            parser->cursor += 5;
+        } else if (strncmp(parser->cursor, "null", 4) == 0) {
+            value = json_new(JSON_NULL);
+            parser->cursor += 4;
+        } else {
+            json_fail(parser, "unexpected word");
+            return NULL;
+        }
+        return value;
+    default:
+        value = json_new(JSON_NUMBER);
+        if (json_parse_number(parser, &value->number) != 0) {
+            json_free(value);
+            return NULL;
+        }
+        return value;
+    }
+}
+
+/*
+ * Parse text as one JSON value. On failure returns NULL and describes the
+ * problem, with its line and column, in error.
+ */
+static JsonValue *json_parse(const char *text, char *error, size_t error_size)
+{
+    JsonParser parser;
+    JsonValue *root;
+
+    parser.start = text;
+    parser.cursor = text;
+    parser.error = NULL;
+    /* A UTF-8 byte order mark, as some editors write, is skipped. */
+    if ((unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB &&
+        (unsigned char)text[2] == 0xBF) {
+        parser.cursor += 3;
+    }
+    root = json_parse_value(&parser, 0);
+    if (root != NULL) {
+        json_skip_space(&parser);
+        if (*parser.cursor != '\0') {
+            json_fail(&parser, "unexpected text after the end");
+            json_free(root);
+            root = NULL;
+        }
+    }
+    if (root == NULL) {
+        const char *cursor;
+        int line = 1;
+        int column = 1;
+        for (cursor = text; cursor < parser.cursor && *cursor != '\0'; cursor++) {
+            if (*cursor == '\n') {
+                line++;
+                column = 1;
+            } else {
+                column++;
+            }
+        }
+        snprintf(error, error_size, "line %d, column %d: %s", line, column,
+                 parser.error == NULL ? "invalid JSON" : parser.error);
+    }
+    return root;
+}
+
+/* The first member named key anywhere below node, in document order. */
+static const JsonValue *json_find(const JsonValue *node, const char *key)
+{
+    const JsonValue *child;
+    if (node == NULL) return NULL;
+    for (child = node->child; child != NULL; child = child->next) {
+        const JsonValue *found;
+        if (child->key != NULL && strcmp(child->key, key) == 0) return child;
+        found = json_find(child, key);
+        if (found != NULL) return found;
+    }
+    return NULL;
+}
+
+static const JsonValue *json_find_object(const JsonValue *root, const char *object_key)
+{
+    const JsonValue *object = json_find(root, object_key);
+    return object != NULL && object->type == JSON_OBJECT ? object : NULL;
+}
+
+static int setting_string(const JsonValue *root, const char *key, char *out, size_t out_size)
+{
+    const JsonValue *value = json_find(root, key);
+    int written;
+    if (value == NULL) return -1;
+    if (value->type != JSON_STRING) {
+        log_message("WARNING", "Setting '%s' should be a string in quotes; ignoring it", key);
+        return -1;
+    }
+    written = snprintf(out, out_size, "%s", value->string);
+    if (written < 0 || (size_t)written >= out_size) {
+        log_message("WARNING", "Setting '%s' is too long; ignoring it", key);
+        return -1;
+    }
+    return 0;
+}
+
+static int setting_string_in_object(const JsonValue *root, const char *object_key,
+                                    const char *key, char *out, size_t out_size)
+{
+    const JsonValue *object = json_find_object(root, object_key);
+    return object == NULL ? -1 : setting_string(object, key, out, out_size);
+}
+
+/* Returns 0 with a whole number from 0 to 100, 1 when missing, -1 when invalid. */
+static int setting_int_in_object(const JsonValue *root, const char *object_key,
+                                 const char *key, int *out)
+{
+    const JsonValue *object = json_find_object(root, object_key);
+    const JsonValue *value;
+
+    if (object == NULL) return 1;
+    value = json_find(object, key);
+    if (value == NULL) return 1;
+    if (value->type != JSON_NUMBER || value->number < 0 || value->number > 100 ||
+        value->number != (double)(int)value->number) {
+        return -1;
+    }
+    *out = (int)value->number;
+    return 0;
+}
+
+static int setting_bool(const JsonValue *root, const char *key, int fallback)
+{
+    const JsonValue *value = json_find(root, key);
+
+    if (value == NULL) return fallback;
+    if (value->type == JSON_BOOL) return value->boolean;
     /* Common slips such as "false" in quotes, False or 0 are accepted with a warning. */
-    {
-        const char *word = value + (*value == '"');
-        if (strncasecmp(word, "true", 4) == 0 || *word == '1') {
+    if (value->type == JSON_STRING) {
+        if (strcasecmp(value->string, "true") == 0 || strcmp(value->string, "1") == 0) {
             log_message("WARNING", "Setting '%s' should be JSON true; treating it as true", key);
             return 1;
         }
-        if (strncasecmp(word, "false", 5) == 0 || *word == '0') {
+        if (strcasecmp(value->string, "false") == 0 || strcmp(value->string, "0") == 0) {
             log_message("WARNING", "Setting '%s' should be JSON false; treating it as false", key);
             return 0;
         }
+    } else if (value->type == JSON_NUMBER && (value->number == 0 || value->number == 1)) {
+        log_message("WARNING", "Setting '%s' should be JSON %s; treating it as %s", key,
+                    value->number != 0 ? "true" : "false", value->number != 0 ? "true" : "false");
+        return value->number != 0;
     }
     log_message("WARNING", "Setting '%s' is not true or false; using %s",
                 key, fallback ? "true" : "false");
@@ -964,7 +1253,23 @@ static int read_file(const char *path, char **contents)
     return 0;
 }
 
-static void read_parallel_int(const char *preset, const char *key, int minimum,
+/* Read and parse a JSON file; an invalid file is reported with its line. */
+static int read_json_file(const char *path, JsonValue **root)
+{
+    char *text = NULL;
+    char error[128];
+
+    if (read_file(path, &text) != 0) return -1;
+    *root = json_parse(text, error, sizeof(error));
+    free(text);
+    if (*root == NULL) {
+        log_message("ERROR", "'%s' is not valid JSON (%s)", path, error);
+        return -1;
+    }
+    return 0;
+}
+
+static void read_parallel_int(const JsonValue *preset, const char *key, int minimum,
                               int maximum, int *value)
 {
     int parsed = *value;
@@ -978,7 +1283,7 @@ static void read_parallel_int(const char *preset, const char *key, int minimum,
 }
 
 /* video_process.parallel_encoding: how many HandBrake jobs run at once. */
-static void apply_parallel_settings(Config *config, const char *preset)
+static void apply_parallel_settings(Config *config, const JsonValue *preset)
 {
     char mode[16];
     if (setting_string_in_object(preset, "parallel_encoding", "mode", mode, sizeof(mode)) == 0) {
@@ -997,8 +1302,8 @@ static void apply_parallel_settings(Config *config, const char *preset)
 
 static int apply_preset_file(Config *config, const char *path)
 {
-    char *preset = NULL;
-    if (read_file(path, &preset) != 0) {
+    JsonValue *preset = NULL;
+    if (read_json_file(path, &preset) != 0) {
         return -1;
     }
     config->image_enabled = setting_bool(preset, "image_process_toggle", config->image_enabled);
@@ -1028,7 +1333,7 @@ static int apply_preset_file(Config *config, const char *path)
     setting_string(preset, "HandBrake_presets_path", config->handbrake_preset, sizeof(config->handbrake_preset));
     config->handbrake_hw_decode = setting_bool(preset, "HandBrake_hw_decoding", config->handbrake_hw_decode);
     apply_parallel_settings(config, preset);
-    free(preset);
+    json_free(preset);
     return 0;
 }
 
@@ -1036,7 +1341,7 @@ static int load_config(Config *config)
 {
     const char *home = getenv("HOME");
     char settings_path[MAX_PATH_LEN];
-    char *json = NULL;
+    JsonValue *json = NULL;
     if (home == NULL || home[0] == '\0') {
         log_message("ERROR", "HOME environment variable is not set");
         return -1;
@@ -1046,14 +1351,14 @@ static int load_config(Config *config)
         log_message("ERROR", "Settings file path is too long");
         return -1;
     }
-    if (read_file(settings_path, &json) != 0) {
+    if (read_json_file(settings_path, &json) != 0) {
         return -1;
     }
     memset(config, 0, sizeof(*config));
     if (setting_string(json, "src_dir_path", config->src_dir, sizeof(config->src_dir)) != 0 ||
         setting_string(json, "dst_dir_path", config->dst_dir, sizeof(config->dst_dir)) != 0 ||
         setting_string(json, "default_preset_path", config->default_preset, sizeof(config->default_preset)) != 0) {
-        free(json);
+        json_free(json);
         log_message("ERROR", "Required setting is missing from %s", settings_path);
         return -1;
     }
@@ -1081,7 +1386,7 @@ static int load_config(Config *config)
                              config->custom_log_file_path,
                              sizeof(config->custom_log_file_path));
     config->create_log_dst_dir = setting_bool(json, "create_log_dst_dir_toggle", 1);
-    free(json);
+    json_free(json);
     return 0;
 }
 
@@ -1386,9 +1691,15 @@ static int process_image(Item *item, const Config *config)
         argv[argc++] = (char *)image_limits[limit][1];
     }
     argv[argc++] = input;
+    /* Turn the pixels upright and reset the EXIF orientation, so removing EXIF never leaves a photo sideways. */
+    argv[argc++] = "-auto-orient";
     argv[argc++] = "-quality";
     argv[argc++] = quality;
-    if (config->remove_all_exif) argv[argc++] = "-strip";
+    /* Remove EXIF, XMP, IPTC and comments, but keep the colour profile. */
+    if (config->remove_all_exif) {
+        argv[argc++] = "+profile";
+        argv[argc++] = "!icc,*";
+    }
     argv[argc++] = temporary_path;
     argv[argc] = NULL;
     status = run_process(argv);
@@ -1404,6 +1715,16 @@ static int process_image(Item *item, const Config *config)
                     "Image conversion failed for '%s' (install ImageMagick)" :
                     "Image conversion failed for '%s'", item->src_path);
         return -1;
+    }
+    if (config->remove_gps_exif && !config->remove_all_exif) {
+        char *gps_argv[] = {"exiftool", "-q", "-q", "-overwrite_original",
+                            "-gps:all=", "-xmp:gps*=", temporary_path, NULL};
+        if (run_process(gps_argv) != 0) {
+            discard_output(temporary_path);
+            log_message("ERROR", "Unable to remove GPS data from '%s'; it was not written",
+                        item->src_path);
+            return -1;
+        }
     }
     if (require_regular_file(temporary_path, "image output", &info) != 0) {
         discard_output(temporary_path);
@@ -1573,12 +1894,12 @@ static long long physical_memory_bytes(void)
 /* The HandBrake preset's VideoEncoder, e.g. "vt_h265". */
 static void read_handbrake_encoder(const Config *config, char *encoder, size_t encoder_size)
 {
-    char *preset = NULL;
+    JsonValue *preset = NULL;
     encoder[0] = '\0';
     if (config->handbrake_preset[0] == '\0') return;
-    if (read_file(config->handbrake_preset, &preset) != 0) return;
+    if (read_json_file(config->handbrake_preset, &preset) != 0) return;
     if (setting_string(preset, "VideoEncoder", encoder, encoder_size) != 0) encoder[0] = '\0';
-    free(preset);
+    json_free(preset);
 }
 
 /*
@@ -2944,6 +3265,27 @@ static void print_usage(void)
     printf("\nMade by %s - %s\n", INCOMING_VENDOR, INCOMING_HOMEPAGE);
 }
 
+/* Whether an executable named name is on PATH. */
+static int program_on_path(const char *name)
+{
+    const char *path = getenv("PATH");
+    char candidate[MAX_PATH_LEN];
+
+    while (path != NULL && *path != '\0') {
+        const char *colon = strchr(path, ':');
+        size_t length = colon == NULL ? strlen(path) : (size_t)(colon - path);
+        /* An empty PATH entry means the current directory. */
+        int written = length == 0 ?
+            snprintf(candidate, sizeof(candidate), "./%s", name) :
+            snprintf(candidate, sizeof(candidate), "%.*s/%s", (int)length, path, name);
+        if (written > 0 && (size_t)written < sizeof(candidate) && access(candidate, X_OK) == 0) {
+            return 1;
+        }
+        path = colon == NULL ? NULL : colon + 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     Config config;
@@ -3008,6 +3350,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "Unable to open log file '%s': %s\n", log_path, strerror(errno));
         return EXIT_FAILURE;
     }
+    /* Converters started later must not inherit the log file. */
+    fcntl(fileno(log_file), F_SETFD, FD_CLOEXEC);
     if (install_signal_handlers() != 0) {
         fclose(log_file);
         return EXIT_FAILURE;
@@ -3124,6 +3468,13 @@ int main(int argc, char **argv)
             fclose(log_file);
             return EXIT_FAILURE;
         }
+    }
+    if (config.image_enabled && config.remove_gps_exif && !config.remove_all_exif &&
+        !program_on_path("exiftool")) {
+        /* Never write a photo with its location when the user asked for it to go. */
+        log_message("WARNING", "remove_only_gps_exif_data needs exiftool, which is not installed; "
+                    "removing all EXIF data instead");
+        config.remove_all_exif = 1;
     }
     if (video_jobs_option != NULL) {
         char *end = NULL;

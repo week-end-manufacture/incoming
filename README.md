@@ -253,8 +253,8 @@ The C implementation reads these preset keys:
 | `image_process.output_ext` | string | `.jpg` | Image output extension |
 | `image_process.output_quality` | integer | `85` | ImageMagick output quality from `0` to `100` |
 | `video_process.output_video_ext` | string | `.mp4` | Video output extension |
-| `remove_all_exif_data` | boolean | `false` | Remove EXIF with ImageMagick `-strip` |
-| `remove_only_gps_exif_data` | boolean | `false` | Read but not applied by the current implementation |
+| `remove_all_exif_data` | boolean | `false` | Remove EXIF, XMP, IPTC and comments; the colour (ICC) profile is kept |
+| `remove_only_gps_exif_data` | boolean | `false` | Remove only location (GPS) data with `exiftool`; without `exiftool`, all EXIF is removed instead |
 | `HandBrake_presets_path` | string | none | HandBrake preset JSON path |
 | `video_process.HandBrake_hw_decoding` | boolean | `true` | On macOS, pass `--enable-hw-decoding videotoolbox` to HandBrakeCLI |
 | `video_process.parallel_encoding.mode` | string | `auto` | `auto`, `fixed` or `off`; see Concurrent Video Encoding |
@@ -493,17 +493,17 @@ make CC=clang CFLAGS="-std=c11 -O0 -g -Wall -Wextra -Wpedantic"
 
 ## Known Limitations
 
-- The JSON reader is not a general-purpose JSON parser; it searches for the
-  required keys as strings. Complex JSON formatting and escaped strings should
-  be used with care.
+- Settings and presets must be valid JSON (escapes such as `\uc0ac` are
+  decoded). An invalid file stops the run with the line and column of the
+  problem. A key is looked up anywhere in its file, so keep key names unique.
 - Paths are limited to 4096 bytes.
 - The video encoder is currently fixed to HandBrakeCLI in the C implementation.
 - `ffmpeg` settings remain in the example preset, but are not used by the
   current C video-processing path.
 - Some legacy settings, including `open_dst_dir_when_done`, are not applied by
   the C implementation.
-- Only the remove-all-EXIF option is passed to ImageMagick. The GPS-only option
-  is currently read but does not affect processing.
+- Images are always turned upright from their EXIF orientation
+  (`-auto-orient`), so removing EXIF never leaves a photo sideways.
 - Hidden files in directories are included by default. Set
   `process_hidden_files_toggle` to `false` in the selected preset to skip
   hidden files and directories.

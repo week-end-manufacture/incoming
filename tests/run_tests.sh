@@ -470,7 +470,10 @@ T="$WORK/ziplink"; mkdir -p "$T/in" "$T/victim" "$T/mk"
 run -i "$T/in" -o "$T/out"
 check "nothing written outside" '[ -z "$(ls "$T/victim")" ]'
 check "extracted link removed" '[ ! -L "$T/in/a_zip/evil" ] && [ ! -L "$T/in/b_zip/evil" ]'
-check "plain file next to the link extracted" '[ -f "$T/out/a_zip/note.txt" ]'
+# Linux unzip extracts note.txt and the link (which incoming then removes);
+# macOS unzip refuses a link that points outside and fails the archive, which
+# is then copied as it is. Either way nothing is lost.
+check "plain file extracted, or the archive copied" '[ -f "$T/out/a_zip/note.txt" ] || cmp -s "$T/in/a.zip" "$T/out/a.zip"'
 check "no link in the output" '[ -z "$(find "$T/out" -type l)" ]'
 (cd "$T/mk" && zip -q "$T/in/link.7z" note.txt)
 run -i "$T/in" -o "$T/out-7z"
@@ -515,6 +518,66 @@ echo l > "$T/in/.ic-extract-abc123/l.txt"; echo k > "$T/in/k.txt"
 run -i "$T/in" -o "$T/out"; status=$?
 check "exit status 0" '[ $status -eq 0 ]'
 check "leftover skipped" '[ ! -e "$T/out/.ic-extract-abc123" ]'
+
+echo "settings with \\u escapes (Korean paths) are read correctly"
+new_home unicode
+T="$WORK/unicode"; mkdir -p "$T/사진"
+echo k > "$T/사진/k.txt"
+cat > "$HOME/.config/incoming/settings.json" <<EOF
+{"src_dir_path":"$T/\uc0ac\uc9c4","dst_dir_path":"$T/out \"quoted\"","default_preset_path":".config/incoming/preset/preset.json"}
+EOF
+run; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "escaped source and destination used" '[ -f "$T/out \"quoted\"/k.txt" ]'
+
+echo "an invalid settings file is reported with its line"
+new_home badjson
+printf '{\n"src_dir_path":"/tmp",\n"dst_dir_path":"/tmp/x",\n}\n' > "$HOME/.config/incoming/settings.json"
+run; status=$?
+check "exit status 1" '[ $status -eq 1 ]'
+check "line reported" 'grep -q "not valid JSON (line 4" "$WORK/stderr"'
+
+echo "images are turned upright; EXIF removal keeps the colour profile"
+new_home orient
+T="$WORK/orient"; mkdir -p "$T/in"; echo i > "$T/in/i.png"
+: > "$MAGICK_ARGS"
+run -i "$T/in" -o "$T/out"
+check "auto-orient passed" 'grep -q -- "-auto-orient" "$MAGICK_ARGS"'
+check "no profile removal by default" '! grep -q -- "+profile" "$MAGICK_ARGS"'
+sed 's/"process_hidden_files_toggle":true/"process_hidden_files_toggle":true,"remove_all_exif_data":true/' \
+    "$HOME/.config/incoming/preset/preset.json" > "$WORK/preset.tmp" &&
+    mv "$WORK/preset.tmp" "$HOME/.config/incoming/preset/preset.json"
+: > "$MAGICK_ARGS"
+run -i "$T/in" -o "$T/out-noexif"
+check "EXIF removed, ICC kept" 'grep -q -- "+profile !icc,\*" "$MAGICK_ARGS"'
+check "-strip no longer used" '! grep -q -- " -strip " "$MAGICK_ARGS"'
+
+echo "remove_only_gps_exif_data removes GPS data with exiftool"
+new_home gps
+sed 's/"process_hidden_files_toggle":true/"process_hidden_files_toggle":true,"remove_only_gps_exif_data":true/' \
+    "$HOME/.config/incoming/preset/preset.json" > "$WORK/preset.tmp" &&
+    mv "$WORK/preset.tmp" "$HOME/.config/incoming/preset/preset.json"
+T="$WORK/gps"; mkdir -p "$T/in" "$T/exiftool-bin"; echo g > "$T/in/g.png"; echo bad > "$T/in/fail-gps.png"
+cat > "$T/exiftool-bin/exiftool" <<EOF
+#!/bin/sh
+for f; do :; done
+echo "\$*" >> "$T/exiftool.args"
+case "\$f" in *fail-gps*) exit 1 ;; esac
+EOF
+chmod +x "$T/exiftool-bin/exiftool"
+: > "$MAGICK_ARGS"
+(PATH="$T/exiftool-bin:$PATH"; export PATH; run -i "$T/in" -o "$T/out"); status=$?
+check "exit status 1 (exiftool failed on one image)" '[ $status -eq 1 ]'
+check "GPS tags removed" 'grep -q -- "-gps:all= -xmp:gps\*=" "$T/exiftool.args"'
+check "image written" '[ -f "$T/out/g.jpg" ]'
+check "image whose GPS data stayed is not written" '[ -z "$(find "$T/out" -name "fail-gps*")" ]'
+check "other metadata kept" '! grep -q -- "+profile" "$MAGICK_ARGS"'
+if ! command -v exiftool >/dev/null 2>&1; then
+    : > "$MAGICK_ARGS"
+    run -i "$T/in" -o "$T/out-noexiftool"
+    check "without exiftool: all EXIF removed instead" 'grep -q -- "+profile !icc,\*" "$MAGICK_ARGS"'
+    check "without exiftool: warning" 'grep -q "needs exiftool" "$WORK/stderr"'
+fi
 
 echo "--dummy writes placeholders only"
 new_home dummy

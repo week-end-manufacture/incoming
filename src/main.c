@@ -459,6 +459,10 @@ static int mkdir_p(const char *path)
     char *cursor;
     struct stat st;
 
+    if (path[0] == '\0') {
+        errno = ENOENT;
+        return -1;
+    }
     if (stat(path, &st) == 0) return S_ISDIR(st.st_mode) ? 0 : -1;
     if (strlen(path) >= sizeof(buffer)) return -1;
     snprintf(buffer, sizeof(buffer), "%s", path);
@@ -2636,6 +2640,26 @@ static int check_zip_size(const Item *item)
     return 0;
 }
 
+static const char *archive_type(const Item *item)
+{
+    return strcasecmp(item->extension, ".zip") == 0 ? "zip" :
+           strcasecmp(item->extension, ".rar") == 0 ? "rar" : "7z";
+}
+
+/* The folder an archive is extracted into: "<name>_<type>" next to it. */
+static int archive_folder_path(const Item *item, char *out, size_t out_size)
+{
+    char name[MAX_PATH_LEN];
+    char *dot;
+    int written;
+
+    snprintf(name, sizeof(name), "%s", item->name);
+    dot = strrchr(name, '.');
+    if (dot != NULL) *dot = '\0';
+    written = snprintf(out, out_size, "%s/%s_%s", item->src_dir, name, archive_type(item));
+    return written < 0 || (size_t)written >= out_size ? -1 : 0;
+}
+
 /*
  * Extract an archive into "<name>_<type>" next to it. The archive is first
  * extracted into a new, empty hidden folder; links and special files are
@@ -2644,25 +2668,18 @@ static int check_zip_size(const Item *item)
  */
 static int extract_archive(Item *item, char *directory, size_t directory_size)
 {
-    char name[MAX_PATH_LEN];
     char temporary[MAX_PATH_LEN];
     char destination_arg[MAX_PATH_LEN + 3];
     struct stat info;
     const char *type;
-    char *dot;
     char *argv[10];
 
     if (require_regular_file(item->src_path, "archive source", &info) != 0) return -1;
-    snprintf(name, sizeof(name), "%s", item->name);
-    dot = strrchr(name, '.');
-    if (dot != NULL) *dot = '\0';
-    type = strcasecmp(item->extension, ".zip") == 0 ? "zip" :
-           strcasecmp(item->extension, ".rar") == 0 ? "rar" : "7z";
+    type = archive_type(item);
     {
-        int written = snprintf(directory, directory_size, "%s/%s_%s", item->src_dir, name, type);
         int temporary_written = snprintf(temporary, sizeof(temporary), "%s/.ic-extract-XXXXXX",
                                          item->src_dir);
-        if (written < 0 || (size_t)written >= directory_size ||
+        if (archive_folder_path(item, directory, directory_size) != 0 ||
             temporary_written < 0 || (size_t)temporary_written >= sizeof(temporary)) {
             log_message("ERROR", "Extraction path is too long for '%s'", item->src_path);
             return -1;
@@ -3097,11 +3114,12 @@ static int unlink_source_if_requested(Item *item, int unlink_sources)
     return 0;
 }
 
-static void print_process_start(const Config *config)
+static void print_process_start(const Config *config, const char *log_path)
 {
     printf("\nProcess start"
            "\n- incoming:  [%s]"
            "\n- outgoing:  [%s]"
+           "\n- log:       [%s]"
            "\n- preset:    [%s]"
            "\n\t- image process: %s"
            "\n\t\t%s"
@@ -3111,13 +3129,77 @@ static void print_process_start(const Config *config)
            "\n\t\t==> %s (with incoming and preset [%s])"
            "\n\t- archive process: %s"
            "\n\t\t.zip,.rar,.7z ==> %s\n\n",
-           config->src_dir, config->dst_dir, config->default_preset,
+           config->src_dir, config->dst_dir, log_path, config->default_preset,
            config->image_enabled ? "True" : "False", config->image_ext,
            config->output_image_ext, config->output_quality,
            config->video_enabled ? "True" : "False", config->video_ext,
            config->output_video_ext, config->handbrake_preset,
            config->archive_enabled ? "True" : "False",
            config->archive_enabled ? "extracted to <name>_<type>" : "copied as they are");
+}
+
+/*
+ * --dry-run: show what each file would become, changing nothing. Paths get
+ * the same " (N)" suffix a real run would give them next to existing files.
+ */
+static void print_plan(const ItemList *list, const Config *config, int unlink_sources)
+{
+    size_t converted = 0, extracted = 0, copied = 0, skipped = 0;
+    off_t total = 0;
+    char total_size[64];
+    size_t i;
+
+    printf("Dry run: nothing is converted, copied, extracted or deleted\n\n");
+    for (i = 0; i < list->count; i++) {
+        const Item *item = &list->items[i];
+        char target[MAX_PATH_LEN];
+        const char *action;
+        int planned = 0;
+
+        total += item->incoming_size;
+        if (item->kind == KIND_IMAGE || item->kind == KIND_VIDEO) {
+            int enabled = item->kind == KIND_IMAGE ? config->image_enabled : config->video_enabled;
+            const char *extension = item->kind == KIND_IMAGE ? config->output_image_ext :
+                                                               config->output_video_ext;
+            if (!enabled) {
+                action = item->kind == KIND_IMAGE ? "skip (image processing is off)" :
+                                                    "skip (video processing is off)";
+            } else {
+                action = "convert";
+                planned = converted_output_path(item->dst_dir, item->name, extension,
+                                                target, sizeof(target)) == 0;
+            }
+        } else if (item->kind == KIND_ARCHIVE) {
+            action = "extract";
+            planned = archive_folder_path(item, target, sizeof(target)) == 0;
+        } else {
+            action = "copy";
+            planned = reserve_output_path(item->dst_path, target, sizeof(target)) == 0;
+        }
+        if (!planned && strncmp(action, "skip", 4) != 0) action = "fail (path is too long)";
+        if (strncmp(action, "convert", 7) == 0) converted++;
+        else if (strncmp(action, "extract", 7) == 0) extracted++;
+        else if (strncmp(action, "copy", 4) == 0) copied++;
+        else skipped++;
+        if (planned) {
+            printf("  %-8s %s\n           -> %s\n", action, item->src_path, target);
+            log_file_only("INFO", "Dry run: %s '%s' -> '%s'", action, item->src_path, target);
+        } else {
+            printf("  %s: %s\n", action, item->src_path);
+            log_file_only("INFO", "Dry run: %s '%s'", action, item->src_path);
+        }
+    }
+    format_size(total, total_size, sizeof(total_size));
+    printf("\n%zu to convert, %zu to extract, %zu to copy, %zu skipped (%s in total)\n",
+           converted, extracted, copied, skipped, total_size);
+    if (extracted > 0) {
+        printf("Files inside archives are planned once the archive is extracted.\n");
+    }
+    if (unlink_sources) {
+        printf("With --unlink, each source is deleted after its output is checked.\n");
+    }
+    log_message("INFO", "Dry run: %zu to convert, %zu to extract, %zu to copy, %zu skipped",
+                converted, extracted, copied, skipped);
 }
 
 static void print_result(off_t incoming, off_t outgoing)
@@ -3138,6 +3220,83 @@ static void print_result(off_t incoming, off_t outgoing)
            completed_at, incoming_size, outgoing_size);
 }
 
+#define LOG_ROTATE_BYTES (10L * 1024 * 1024)
+#define LOG_KEEP_ROTATED 5
+#define REPORT_KEEP 100
+
+/*
+ * Once the log passes LOG_ROTATE_BYTES it becomes "<log>.1"; older copies
+ * move up to "<log>.5" and the oldest is dropped.
+ */
+static void rotate_log(const char *path)
+{
+    struct stat info;
+    char older[MAX_PATH_LEN];
+    char newer[MAX_PATH_LEN];
+    int n;
+
+    if (lstat(path, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < LOG_ROTATE_BYTES) return;
+    for (n = LOG_KEEP_ROTATED - 1; n >= 1; n--) {
+        if (snprintf(newer, sizeof(newer), "%s.%d", path, n) >= (int)sizeof(newer) ||
+            snprintf(older, sizeof(older), "%s.%d", path, n + 1) >= (int)sizeof(older)) return;
+        if (rename(newer, older) != 0 && errno != ENOENT) return;
+    }
+    if (snprintf(newer, sizeof(newer), "%s.1", path) >= (int)sizeof(newer)) return;
+    rename(path, newer);
+}
+
+/* Open the log for appending; a new log is readable by its owner only. */
+static FILE *open_log(const char *path)
+{
+    FILE *file;
+    int fd;
+
+    rotate_log(path);
+    fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0600);
+    if (fd < 0) return NULL;
+    /* Converters started later must not inherit the log file. */
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    file = fdopen(fd, "a");
+    if (file == NULL) close(fd);
+    return file;
+}
+
+static int compare_strings(const void *left, const void *right)
+{
+    return strcmp(*(char *const *)left, *(char *const *)right);
+}
+
+/* Keep the REPORT_KEEP newest "report_*.txt" files in log_dir. */
+static void prune_reports(const char *log_dir)
+{
+    PathStack names = {0};
+    PathStack reports = {0};
+    char path[MAX_PATH_LEN];
+    size_t i;
+
+    if (list_directory(log_dir, &names) != 0) return;
+    for (i = 0; i < names.count; i++) {
+        size_t length = strlen(names.paths[i]);
+        if (strncmp(names.paths[i], "report_", 7) == 0 && length > 11 &&
+            strcmp(names.paths[i] + length - 4, ".txt") == 0) {
+            path_stack_push(&reports, names.paths[i]);
+        }
+    }
+    path_stack_free(&names);
+    if (reports.count > REPORT_KEEP) {
+        /* Names carry a sortable timestamp, so the oldest sort first. */
+        qsort(reports.paths, reports.count, sizeof(reports.paths[0]), compare_strings);
+        for (i = 0; i + REPORT_KEEP < reports.count; i++) {
+            struct stat info;
+            if (path_join(path, sizeof(path), log_dir, reports.paths[i]) == 0 &&
+                lstat(path, &info) == 0 && S_ISREG(info.st_mode)) {
+                unlink(path);
+            }
+        }
+    }
+    path_stack_free(&reports);
+}
+
 static int write_report(const char *log_dir, const ItemList *list,
                         off_t incoming, off_t outgoing)
 {
@@ -3156,12 +3315,25 @@ static int write_report(const char *log_dir, const ItemList *list,
         localtime_r(&now, &tm_now);
         strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S", &tm_now);
     }
-    if (snprintf(report_path, sizeof(report_path), "%s/report_%s.txt", log_dir, timestamp) >=
-        (int)sizeof(report_path)) {
-        log_message("ERROR", "Report path is too long");
-        return -1;
+    {
+        /* Two runs in the same second get report_<time>_2.txt and so on. */
+        int attempt;
+        int fd = -1;
+        for (attempt = 1; attempt <= 100 && fd < 0; attempt++) {
+            int written = attempt == 1 ?
+                snprintf(report_path, sizeof(report_path), "%s/report_%s.txt", log_dir, timestamp) :
+                snprintf(report_path, sizeof(report_path), "%s/report_%s_%d.txt", log_dir,
+                         timestamp, attempt);
+            if (written < 0 || written >= (int)sizeof(report_path)) {
+                log_message("ERROR", "Report path is too long");
+                return -1;
+            }
+            fd = open(report_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+            if (fd < 0 && errno != EEXIST) break;
+        }
+        report = fd < 0 ? NULL : fdopen(fd, "w");
+        if (report == NULL && fd >= 0) close(fd);
     }
-    report = fopen(report_path, "w");
     if (report == NULL) {
         log_message("ERROR", "Unable to write report '%s': %s", report_path, strerror(errno));
         return -1;
@@ -3201,6 +3373,7 @@ static int write_report(const char *log_dir, const ItemList *list,
         return -1;
     }
     log_message("INFO", "Report written: %s", report_path);
+    prune_reports(log_dir);
     return 0;
 }
 
@@ -3479,6 +3652,7 @@ static void print_usage(void)
     puts("  -s, --settings            Open ~/.config/incoming");
     puts("  -d, --dummy               Create dummy files");
     puts("  -u, --unlink              Delete processed source files");
+    puts("  -n, --dry-run             Show what would happen; change nothing");
     puts("  -j, --video_jobs N|auto   Videos converted at once (default: preset)");
     puts("  -J, --image_jobs N|auto   Images converted at once (default: preset, else auto)");
     puts("  -v, --version             Show version");
@@ -3514,6 +3688,7 @@ int main(int argc, char **argv)
     int dummy = 0;
     int unlink_sources = 0;
     int open_settings = 0;
+    int dry_run = 0;
     const char *user_preset = NULL;
     const char *video_jobs_option = NULL;
     const char *image_jobs_option = NULL;
@@ -3567,13 +3742,11 @@ int main(int argc, char **argv)
         fprintf(stderr, "Log file path is too long\n");
         return EXIT_FAILURE;
     }
-    log_file = fopen(log_path, "a");
+    log_file = open_log(log_path);
     if (log_file == NULL) {
         fprintf(stderr, "Unable to open log file '%s': %s\n", log_path, strerror(errno));
         return EXIT_FAILURE;
     }
-    /* Converters started later must not inherit the log file. */
-    fcntl(fileno(log_file), F_SETFD, FD_CLOEXEC);
     if (install_signal_handlers() != 0) {
         fclose(log_file);
         return EXIT_FAILURE;
@@ -3604,6 +3777,7 @@ int main(int argc, char **argv)
         else if ((strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--user_preset") == 0) && i + 1 < argc) user_preset = argv[++i];
         else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--dummy") == 0) dummy = 1;
         else if (strcmp(argv[i], "-u") == 0 || strcmp(argv[i], "--unlink") == 0) unlink_sources = 1;
+        else if (strcmp(argv[i], "-n") == 0 || strcmp(argv[i], "--dry-run") == 0) dry_run = 1;
         else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--settings") == 0) open_settings = 1;
         else if ((strcmp(argv[i], "-j") == 0 || strcmp(argv[i], "--video_jobs") == 0) && i + 1 < argc) video_jobs_option = argv[++i];
         else if ((strcmp(argv[i], "-J") == 0 || strcmp(argv[i], "--image_jobs") == 0) && i + 1 < argc) image_jobs_option = argv[++i];
@@ -3622,7 +3796,13 @@ int main(int argc, char **argv)
     }
     trim_trailing_slash(config.src_dir);
     trim_trailing_slash(config.dst_dir);
-    if (strcmp(config.src_dir, config.dst_dir) == 0) {
+    if (config.src_dir[0] == '\0') {
+        log_message("ERROR", "No input given: pass -i PATH or set src_dir_path in settings.json");
+        fclose(log_file);
+        return 2;
+    }
+    /* With no output given, use "[IC]<input>" next to the input, as for output == input. */
+    if (config.dst_dir[0] == '\0' || strcmp(config.src_dir, config.dst_dir) == 0) {
         char parent[MAX_PATH_LEN];
         char *base;
         snprintf(parent, sizeof(parent), "%s", config.src_dir);
@@ -3657,7 +3837,7 @@ int main(int argc, char **argv)
     if (S_ISDIR(source_info.st_mode)) {
         source_root = config.src_dir;
     }
-    if (mkdir_p(config.dst_dir) != 0) {
+    if (!dry_run && mkdir_p(config.dst_dir) != 0) {
         log_message("ERROR", "Unable to create destination '%s': %s",
                     config.dst_dir, strerror(errno));
         fclose(log_file);
@@ -3746,7 +3926,7 @@ int main(int argc, char **argv)
         }
         snprintf(config.handbrake_preset, sizeof(config.handbrake_preset), "%s", preset_path);
     }
-    print_process_start(&config);
+    print_process_start(&config, log_path);
     if (S_ISREG(source_info.st_mode)) {
         const char *slash = strrchr(config.src_dir, '/');
         if (slash == NULL) {
@@ -3758,12 +3938,19 @@ int main(int argc, char **argv)
             source_name = slash + 1;
         }
     }
-    build_item_list(&config, source_parent, source_name, source_root != NULL, !dummy,
-                    &list, &failures);
+    build_item_list(&config, source_parent, source_name, source_root != NULL,
+                    !dummy && !dry_run, &list, &failures);
     log_message("INFO", "Incoming list (%zu files)", list.count);
     for (i = 0; (size_t)i < list.count; i++) {
         log_file_only("INFO", "Incoming: '%s' (%lld bytes)",
                     list.items[i].src_path, (long long)list.items[i].incoming_size);
+    }
+    if (dry_run) {
+        print_plan(&list, &config, unlink_sources);
+        free_items(&list);
+        path_set_free(&reserved_outputs);
+        fclose(log_file);
+        return failures > 0 ? EXIT_FAILURE : EXIT_SUCCESS;
     }
     {
         size_t image_count = 0;

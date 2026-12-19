@@ -231,7 +231,13 @@ The optional `logging` settings control the log file and report destination:
 
 When `custom_log_file_path` is empty, the log is written under
 `~/.config/log/`. The report is written in the same directory as the
-log file.
+log file. The log path is shown at the start of every run.
+
+Once the log passes 10 MB it is renamed to `incoming.log.1`, and older copies
+move up to `incoming.log.5`; the oldest is deleted. Each run writes one
+`report_<date>_<time>.txt`, and only the 100 newest reports are kept. New log
+and report files are readable by their owner only, since they list file
+paths.
 
 ### Image and Video Presets
 
@@ -344,6 +350,7 @@ incoming [options]
 | `-s`, `--settings` | Open the configuration directory |
 | `-d`, `--dummy` | Create dummy files instead of converting or copying |
 | `-u`, `--unlink` | Delete successfully processed source files |
+| `-n`, `--dry-run` | Show what each file would become, changing nothing |
 | `-j N`, `--video_jobs N` | Convert up to `N` videos at once (`auto` uses the preset rules) |
 | `-J N`, `--image_jobs N` | Convert up to `N` images at once (`auto`: one per performance core) |
 | `-v`, `--version` | Print the version |
@@ -370,6 +377,10 @@ file are used:
 incoming
 ```
 
+With no output path in either place, the output goes to `[IC]<input>` next
+to the input, as when the output is the same as the input. With no input path
+in either place, the program stops with exit status 2.
+
 ### Select a Preset
 
 ```sh
@@ -377,6 +388,19 @@ incoming -p travel
 ```
 
 This uses `~/.config/incoming/preset/travel.json`.
+
+### See What a Run Would Do
+
+```sh
+incoming --dry-run -i "/Users/you/Incoming" -o "/Users/you/Outgoing"
+```
+
+`--dry-run` lists every file with what would happen to it (convert, extract,
+copy or skip) and the path it would get, including the ` (N)` suffix used
+next to existing files, then a summary. Nothing is converted, copied,
+extracted, moved or deleted, and the output directory is not created; only
+the log gets the plan. Files inside archives are not listed, because the
+archives are not extracted.
 
 ### Preview the Output Structure
 
@@ -467,7 +491,7 @@ Exit status:
 
 - `0`: every file was processed.
 - `1`: at least one file failed, or the input or output path was invalid.
-- `2`: unknown command-line option.
+- `2`: unknown command-line option, an invalid job count, or no input path.
 - `128 + signal`: stopped by `SIGINT` or `SIGTERM`.
 
 ## Development
@@ -482,7 +506,18 @@ make clean
 
 `make test` runs `tests/run_tests.sh`, which replaces ImageMagick, HandBrake
 and 7z with small fake programs, so only `unzip` and `zip` are needed. GitHub
-Actions builds with `-Werror` and runs the tests on Linux and macOS.
+Actions builds with `-Werror` and runs the tests on Linux and macOS, and runs
+them again on Linux under AddressSanitizer (with leak checks) and
+UndefinedBehaviorSanitizer; any sanitizer report fails the build. Actions are
+pinned to commit SHAs, and Dependabot proposes updates to `develop` monthly.
+
+To run the sanitizer builds locally (GCC on Linux):
+
+```sh
+make clean
+make CC=gcc CFLAGS="-std=c11 -O1 -g -fsanitize=address -fno-sanitize-recover=all"
+make test
+```
 
 The default compiler options are:
 

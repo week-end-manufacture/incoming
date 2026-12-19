@@ -45,6 +45,7 @@ ls "\$running" | wc -l | tr -d ' ' >> "$WORK/handbrake.concurrency"
 [ -n "\${HB_SLEEP:-}" ] && sleep "\$HB_SLEEP"
 case "\${2##*/}" in
 broken*) echo "Encoding: task 1 of 1, 50.00 %"; printf partial > "\$4"; rm -f "\$running/\$\$"; exit 1 ;;
+empty*) : > "\$4"; rm -f "\$running/\$\$"; exit 0 ;;
 esac
 cp "\$2" "\$4"
 echo "Encoding: task 1 of 1, 100.00 %"
@@ -59,6 +60,14 @@ for arg; do case "$arg" in -o*) dir=${arg#-o} ;; esac; done
 [ -n "$dir" ] || { echo "no -o argument" >&2; exit 2; }
 for arg; do last=$arg; done
 cd "$dir" && unzip -q -o "$last"
+EOF
+# ffprobe ... FILE : prints a duration. Empty files have none; outputs named
+# trunc* are 3 seconds long, everything else 10.
+cat > "$FAKEBIN/ffprobe" <<'EOF'
+#!/bin/sh
+for f; do :; done
+[ -s "$f" ] || exit 1
+case "${f##*/}" in trunc*.mp4) echo 3.000000 ;; *) echo 10.000000 ;; esac
 EOF
 chmod +x "$FAKEBIN"/*
 
@@ -323,8 +332,8 @@ check "exit status 0" '[ $status -eq 0 ]'
 check "file copied" '[ -f "$T/out/solo.txt" ]'
 
 echo "destination inside source is not scanned again"
-new_home nested
-T="$WORK/nested"; mkdir -p "$T/in"
+new_home archnested
+T="$WORK/archnested"; mkdir -p "$T/in"
 echo n > "$T/in/n.txt"
 run -i "$T/in" -o "$T/in/out"
 run -i "$T/in" -o "$T/in/out"; status=$?
@@ -340,6 +349,76 @@ check "exit status 0" '[ $status -eq 0 ]'
 check "source removed" '[ ! -e "$T/in/sub/u.txt" ]'
 check "empty dir removed" '[ ! -e "$T/in/sub" ]'
 check "source root kept" '[ -d "$T/in" ]'
+
+echo "--unlink keeps sources whose output does not check out"
+new_home verify
+T="$WORK/verify"; mkdir -p "$T/in"
+echo v > "$T/in/empty.mov"; echo v > "$T/in/trunc.mov"; echo v > "$T/in/good.mov"
+run -u -i "$T/in" -o "$T/out"; status=$?
+check "exit status 1" '[ $status -eq 1 ]'
+check "source of empty output kept" '[ -f "$T/in/empty.mov" ]'
+check "source of short output kept" '[ -f "$T/in/trunc.mov" ]'
+check "source of good output removed" '[ ! -e "$T/in/good.mov" ]'
+check "reason logged" 'grep -q "lasts 3.0 s but its source lasts 10.0 s" "$WORK/stderr"'
+T="$WORK/verify-par"; mkdir -p "$T/in"
+echo v > "$T/in/empty.mov"; echo v > "$T/in/good.mov"
+run -u -j 2 -i "$T/in" -o "$T/out"; status=$?
+check "concurrent: exit status 1" '[ $status -eq 1 ]'
+check "concurrent: source of empty output kept" '[ -f "$T/in/empty.mov" ]'
+check "concurrent: source of good output removed" '[ ! -e "$T/in/good.mov" ]'
+
+echo "files already in the destination are never replaced"
+new_home noclobber
+T="$WORK/noclobber"; mkdir -p "$T/in" "$T/out"
+echo new > "$T/in/note.txt"; echo newpic > "$T/in/pic.png"; echo v > "$T/in/clip.mov"
+echo old > "$T/out/note.txt"; echo oldpic > "$T/out/pic.jpg"; echo oldclip > "$T/out/clip.mp4"
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "existing copy kept" '[ "$(cat "$T/out/note.txt")" = old ]'
+check "new copy written beside it" '[ "$(cat "$T/out/note (1).txt")" = new ]'
+check "existing image kept" '[ "$(cat "$T/out/pic.jpg")" = oldpic ]'
+check "new image written beside it" '[ "$(cat "$T/out/pic (1).jpg")" = newpic ]'
+check "existing video kept" '[ "$(cat "$T/out/clip.mp4")" = oldclip ]'
+check "new video written beside it" '[ -f "$T/out/clip (1).mp4" ]'
+run --dummy -i "$T/in" -o "$T/out"; status=$?
+check "dummy keeps existing file" '[ "$(cat "$T/out/note.txt")" = old ]'
+
+echo "archives inside archives are extracted, up to three levels"
+new_home nested
+T="$WORK/nested"; mkdir -p "$T/in" "$T/pack"
+(cd "$T/pack" && echo d4 > deep.txt && zip -q l4.zip deep.txt && zip -q l3.zip l4.zip &&
+ echo n > note.txt && zip -q l2.zip l3.zip note.txt && zip -q "$T/in/l1.zip" l2.zip)
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "second level extracted" '[ -f "$T/out/l1_zip/l2_zip/note.txt" ]'
+check "third level extracted" '[ -d "$T/out/l1_zip/l2_zip/l3_zip" ]'
+check "fourth level copied as it is" '[ -f "$T/out/l1_zip/l2_zip/l3_zip/l4.zip" ]'
+run -i "$T/in" -o "$T/out-again"; status=$?
+check "rerun: exit status 0" '[ $status -eq 0 ]'
+check "rerun: folder from the first run not processed twice" '[ -z "$(find "$T/out-again" -name "* (1)*")" ]'
+run -i "$T/in/l1.zip" -o "$T/out-single"; status=$?
+check "single archive: nested archive extracted" '[ -f "$T/out-single/l1_zip/l2_zip/note.txt" ]'
+
+echo "an archive that fails to extract is copied as it is"
+new_home badzip
+T="$WORK/badzip"; mkdir -p "$T/in"
+echo "not a zip" > "$T/in/bad.zip"
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 1" '[ $status -eq 1 ]'
+check "archive copied" 'cmp -s "$T/in/bad.zip" "$T/out/bad.zip"'
+
+echo "deeply nested folders are walked and cleaned up without recursion"
+new_home deep
+T="$WORK/deep"; d="$T/in"; i=0
+# macOS limits a path to 1024 bytes; Linux allows 4096, enough to have
+# overflowed the old recursive walk.
+if [ "$(uname)" = Linux ]; then levels=1500; else levels=400; fi
+while [ $i -lt $levels ]; do d="$d/a"; i=$((i + 1)); done
+mkdir -p "$d" && echo deep > "$d/deep.txt"
+run -u -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "deep file copied" '[ -n "$(find "$T/out" -name deep.txt)" ]'
+check "deep empty folders removed" '[ ! -e "$T/in/a" ]'
 
 echo "--dummy writes placeholders only"
 new_home dummy

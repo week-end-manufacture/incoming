@@ -33,6 +33,7 @@
 #define INCOMING_HOMEPAGE "https://github.com/week-end-manufacture/incoming"
 #define MAX_PATH_LEN 4096
 #define MAX_VIDEO_JOBS 16
+#define MAX_ARCHIVE_DEPTH 3
 
 typedef enum { KIND_VIDEO, KIND_IMAGE, KIND_ARCHIVE, KIND_OTHER } Kind;
 typedef enum { STATE_INCOMING, STATE_OUTGOING, STATE_UNZIPPED, STATE_DELETED, STATE_DUMMY } State;
@@ -50,6 +51,7 @@ typedef struct {
     off_t outgoing_size;
     double processing_seconds;
     int outgoing_completed;
+    int archive_depth;
 } Item;
 
 typedef struct {
@@ -307,10 +309,17 @@ static const char *extension_of(const char *name)
     return dot != NULL && (slash == NULL || dot > slash) ? dot : "";
 }
 
+static int path_exists(const char *path)
+{
+    struct stat info;
+    return lstat(path, &info) == 0;
+}
+
 /*
- * Pick the output path for this run. Two inputs that map to the same output
- * (for example photo.png and photo.jpg both becoming photo.jpg) must not
- * overwrite each other, so later ones get " (1)", " (2)", ... appended.
+ * Pick the output path for this run. An output never replaces a file that is
+ * already in the destination (for example from an earlier run), and two
+ * inputs that map to the same output (photo.png and photo.jpg both becoming
+ * photo.jpg) never overwrite each other: later ones get " (1)", " (2)", ...
  */
 static int reserve_output_path(const char *desired, char *out, size_t out_size)
 {
@@ -318,7 +327,7 @@ static int reserve_output_path(const char *desired, char *out, size_t out_size)
     int stem_length = (int)(extension - desired);
     unsigned int attempt;
 
-    if (!path_set_contains(&reserved_outputs, desired)) {
+    if (!path_set_contains(&reserved_outputs, desired) && !path_exists(desired)) {
         if (snprintf(out, out_size, "%s", desired) >= (int)out_size) return -1;
         path_set_insert_owned(&reserved_outputs, duplicate_string(out));
         return 0;
@@ -327,14 +336,39 @@ static int reserve_output_path(const char *desired, char *out, size_t out_size)
         int written = snprintf(out, out_size, "%.*s (%u)%s",
                                stem_length, desired, attempt, extension);
         if (written < 0 || (size_t)written >= out_size) return -1;
-        if (!path_set_contains(&reserved_outputs, out)) {
-            log_message("WARNING", "Output '%s' is already used in this run; writing '%s'",
-                        desired, out);
+        if (!path_set_contains(&reserved_outputs, out) && !path_exists(out)) {
+            log_message("WARNING", "Output '%s' already exists; writing '%s'", desired, out);
             path_set_insert_owned(&reserved_outputs, duplicate_string(out));
             return 0;
         }
     }
     return -1;
+}
+
+/*
+ * rename() that fails with EEXIST instead of replacing an existing file.
+ * Filesystems without an exclusive rename fall back to link(), and those
+ * without hard links (exFAT) to a check right before the rename.
+ */
+static int rename_no_replace(const char *from, const char *to)
+{
+#if defined(__APPLE__)
+    if (renamex_np(from, to, RENAME_EXCL) == 0) return 0;
+    if (errno != ENOTSUP && errno != EINVAL) return -1;
+#elif defined(__linux__) && defined(RENAME_NOREPLACE)
+    if (renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE) == 0) return 0;
+    if (errno != EINVAL && errno != ENOSYS && errno != ENOTSUP) return -1;
+#endif
+    if (link(from, to) == 0) {
+        unlink(from);
+        return 0;
+    }
+    if (errno == EEXIST) return -1;
+    if (path_exists(to)) {
+        errno = EEXIST;
+        return -1;
+    }
+    return rename(from, to);
 }
 
 /*
@@ -357,15 +391,29 @@ static int temporary_output_path(const char *final_path, char *out, size_t out_s
     return 0;
 }
 
-static int commit_output(const char *temporary_path, const char *final_path)
+/*
+ * Move a finished output into place. final_path is a MAX_PATH_LEN buffer:
+ * if a file appeared there meanwhile, the next free name is picked and
+ * written back into it.
+ */
+static int commit_output(const char *temporary_path, char *final_path)
 {
-    if (rename(temporary_path, final_path) != 0) {
-        log_message("ERROR", "Unable to move '%s' to '%s': %s",
-                    temporary_path, final_path, strerror(errno));
-        unlink(temporary_path);
-        return -1;
+    int attempt;
+
+    for (attempt = 0; attempt < 8; attempt++) {
+        char desired[MAX_PATH_LEN];
+        if (rename_no_replace(temporary_path, final_path) == 0) return 0;
+        if (errno != EEXIST) break;
+        snprintf(desired, sizeof(desired), "%s", final_path);
+        if (reserve_output_path(desired, final_path, MAX_PATH_LEN) != 0) {
+            errno = ENAMETOOLONG;
+            break;
+        }
     }
-    return 0;
+    log_message("ERROR", "Unable to move '%s' to '%s': %s",
+                temporary_path, final_path, strerror(errno));
+    unlink(temporary_path);
+    return -1;
 }
 
 static void discard_output(const char *temporary_path)
@@ -469,7 +517,7 @@ static int copy_descriptor(int input, int output, const char *source, const char
  * Copy into a temporary file and rename it into place, so an interrupted or
  * failed copy never leaves a truncated file under the final name.
  */
-static int copy_file(const char *source, const char *destination)
+static int copy_file(const char *source, char *destination)
 {
     char temporary_path[MAX_PATH_LEN];
     int input;
@@ -516,10 +564,21 @@ static int copy_file(const char *source, const char *destination)
     return commit_output(temporary_path, destination);
 }
 
-static int write_dummy_file(const char *path)
+static int write_dummy_file(const char *desired)
 {
-    FILE *file = fopen(path, "w");
+    char path[MAX_PATH_LEN];
+    FILE *file = NULL;
+    int fd;
 
+    if (reserve_output_path(desired, path, sizeof(path)) != 0) {
+        log_message("ERROR", "Output path is too long for dummy file '%s'", desired);
+        return -1;
+    }
+    fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+    if (fd >= 0) {
+        file = fdopen(fd, "w");
+        if (file == NULL) close(fd);
+    }
     if (file == NULL) {
         log_message("ERROR", "Unable to create dummy file '%s': %s", path, strerror(errno));
         return -1;
@@ -565,47 +624,122 @@ static void list_add(ItemList *list, const char *src_dir, const char *dst_dir,
     item->outgoing_size = 0;
 }
 
+typedef struct {
+    char **paths;
+    size_t count;
+    size_t capacity;
+} PathStack;
+
+static void path_stack_push(PathStack *stack, const char *path)
+{
+    if (stack->count == stack->capacity) {
+        size_t next = stack->capacity == 0 ? 64 : stack->capacity * 2;
+        char **paths = realloc(stack->paths, next * sizeof(*paths));
+        if (paths == NULL) {
+            perror("realloc");
+            exit(EXIT_FAILURE);
+        }
+        stack->paths = paths;
+        stack->capacity = next;
+    }
+    stack->paths[stack->count++] = duplicate_string(path);
+}
+
+static void path_stack_reverse(PathStack *stack, size_t from)
+{
+    size_t low = from;
+    size_t high = stack->count;
+    while (high > low + 1) {
+        char *swap = stack->paths[low];
+        stack->paths[low++] = stack->paths[--high];
+        stack->paths[high] = swap;
+    }
+}
+
+static void path_stack_free(PathStack *stack)
+{
+    size_t i;
+    for (i = 0; i < stack->count; i++) free(stack->paths[i]);
+    free(stack->paths);
+    memset(stack, 0, sizeof(*stack));
+}
+
+/*
+ * Add every file under source to list, mirrored under destination. The walk
+ * uses its own stack instead of recursion, so a deeply nested tree (easy to
+ * build inside an archive) cannot overflow the call stack. Sources and
+ * destinations are pushed in pairs, destination first.
+ */
 static void scan_directory(const char *source, const char *destination,
                            const Config *config, ItemList *list)
 {
-    DIR *directory = opendir(source);
-    struct dirent *entry;
+    PathStack pending = {0};
     char source_path[MAX_PATH_LEN];
     char destination_path[MAX_PATH_LEN];
     struct stat info;
 
-    if (directory == NULL) {
-        log_message("ERROR", "Unable to scan '%s': %s", source, strerror(errno));
-        return;
-    }
-    while ((entry = readdir(directory)) != NULL) {
-        if (terminate_requested) break;
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
-        if (strncmp(entry->d_name, "._", 2) == 0) continue;
-        if (!config->process_hidden && entry->d_name[0] == '.') continue;
-        if (path_join(source_path, sizeof(source_path), source, entry->d_name) != 0 ||
-            path_join(destination_path, sizeof(destination_path), destination, entry->d_name) != 0) {
-            log_message("ERROR", "Path is too long while scanning '%s'", source);
+    path_stack_push(&pending, destination);
+    path_stack_push(&pending, source);
+    while (pending.count >= 2 && !terminate_requested) {
+        char *current_source = pending.paths[--pending.count];
+        char *current_destination = pending.paths[--pending.count];
+        size_t first_child = pending.count;
+        DIR *directory = opendir(current_source);
+        struct dirent *entry;
+
+        if (directory == NULL) {
+            log_message("ERROR", "Unable to scan '%s': %s", current_source, strerror(errno));
+            free(current_source);
+            free(current_destination);
             continue;
         }
-        if (lstat(source_path, &info) != 0) {
-            log_message("WARNING", "Unable to inspect '%s': %s",
-                        source_path, strerror(errno));
-            continue;
-        }
-        if (S_ISDIR(info.st_mode)) {
-            if (excluded_dir_set && info.st_dev == excluded_dir_dev && info.st_ino == excluded_dir_ino) {
-                log_message("INFO", "Skipping destination directory inside source: '%s'", source_path);
+        while ((entry = readdir(directory)) != NULL) {
+            if (terminate_requested) break;
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+            if (strncmp(entry->d_name, "._", 2) == 0) continue;
+            if (!config->process_hidden && entry->d_name[0] == '.') continue;
+            if (path_join(source_path, sizeof(source_path), current_source, entry->d_name) != 0 ||
+                path_join(destination_path, sizeof(destination_path), current_destination,
+                          entry->d_name) != 0) {
+                log_message("ERROR", "Path is too long while scanning '%s'", current_source);
                 continue;
             }
-            scan_directory(source_path, destination_path, config, list);
-        } else if (S_ISREG(info.st_mode)) {
-            if (strncmp(entry->d_name, ".ic-partial-", 12) == 0) continue;
-            list_add(list, source, destination, entry->d_name, source_path, destination_path,
-                     classify(extension_of(entry->d_name), config), STATE_INCOMING, info.st_size);
+            if (lstat(source_path, &info) != 0) {
+                log_message("WARNING", "Unable to inspect '%s': %s",
+                            source_path, strerror(errno));
+                continue;
+            }
+            if (S_ISDIR(info.st_mode)) {
+                if (excluded_dir_set && info.st_dev == excluded_dir_dev &&
+                    info.st_ino == excluded_dir_ino) {
+                    log_message("INFO", "Skipping destination directory inside source: '%s'",
+                                source_path);
+                    continue;
+                }
+                path_stack_push(&pending, destination_path);
+                path_stack_push(&pending, source_path);
+            } else if (S_ISREG(info.st_mode)) {
+                if (strncmp(entry->d_name, ".ic-partial-", 12) == 0) continue;
+                list_add(list, current_source, current_destination, entry->d_name, source_path,
+                         destination_path, classify(extension_of(entry->d_name), config),
+                         STATE_INCOMING, info.st_size);
+            }
         }
+        closedir(directory);
+        /* Visit subdirectories in the order they were read (pairs stay intact). */
+        path_stack_reverse(&pending, first_child);
+        {
+            size_t i;
+            for (i = first_child; i + 1 < pending.count; i += 2) {
+                char *swap = pending.paths[i];
+                pending.paths[i] = pending.paths[i + 1];
+                pending.paths[i + 1] = swap;
+            }
+        }
+        free(current_source);
+        free(current_destination);
     }
-    closedir(directory);
+    path_stack_free(&pending);
 }
 
 static int setting_string_in_range(const char *json, const char *limit,
@@ -1275,7 +1409,7 @@ static void build_handbrake_argv(const Config *config, const char *source,
 }
 
 /* Move a finished conversion into place, or throw away a failed one. */
-static int finish_video(Item *item, const char *output_path,
+static int finish_video(Item *item, char *output_path,
                         const char *temporary_path, int result)
 {
     struct stat info;
@@ -1316,7 +1450,7 @@ static int process_video(Item *item, const Config *config)
 
 /* ---- concurrent video encoding ------------------------------------------ */
 
-static void unlink_source_if_requested(Item *item, int unlink_sources);
+static int unlink_source_if_requested(Item *item, int unlink_sources);
 
 /*
  * Hardware video encode engines in this Mac's media engine. Apple silicon:
@@ -1601,7 +1735,7 @@ static int complete_video_job(VideoJob *job, size_t slot, size_t video_count, in
     if (job->item->outgoing_completed) {
         job->item->processing_seconds = elapsed_seconds(&job->started_at, &completed_at);
     }
-    unlink_source_if_requested(job->item, unlink_sources);
+    if (unlink_source_if_requested(job->item, unlink_sources) != 0) result = -1;
     return result;
 }
 
@@ -1779,6 +1913,29 @@ static void free_items(ItemList *list)
     memset(list, 0, sizeof(*list));
 }
 
+/* Drop items whose source is inside directory; returns how many of them came before index. */
+static size_t remove_items_under(ItemList *list, const char *directory, size_t index)
+{
+    size_t length = strlen(directory);
+    size_t read_index;
+    size_t write_index = 0;
+    size_t removed_before = 0;
+
+    for (read_index = 0; read_index < list->count; read_index++) {
+        Item *item = &list->items[read_index];
+        if (strncmp(item->src_path, directory, length) == 0 && item->src_path[length] == '/') {
+            free(item->src_dir); free(item->dst_dir); free(item->name);
+            free(item->extension); free(item->src_path); free(item->dst_path);
+            if (read_index < index) removed_before++;
+            continue;
+        }
+        if (write_index != read_index) list->items[write_index] = *item;
+        write_index++;
+    }
+    list->count = write_index;
+    return removed_before;
+}
+
 /*
  * Build the work list. Archives are extracted first (as the legacy version
  * did) so their contents are converted in the same run.
@@ -1788,7 +1945,6 @@ static void build_item_list(const Config *config, const char *source_parent,
                             ItemList *list, size_t *failures)
 {
     size_t i;
-    size_t extracted = 0;
 
     if (source_is_dir) {
         scan_directory(config->src_dir, config->dst_dir, config, list);
@@ -1808,30 +1964,43 @@ static void build_item_list(const Config *config, const char *source_parent,
         }
     }
     if (!extract || !config->archive_enabled) return;
+    /*
+     * Items found inside an extracted archive are appended to the list, so
+     * archives inside archives are reached by the same loop, up to
+     * MAX_ARCHIVE_DEPTH levels. Deeper ones, and any that fail to extract,
+     * stay STATE_INCOMING and are copied as they are.
+     */
     for (i = 0; i < list->count && !terminate_requested; i++) {
         char directory[MAX_PATH_LEN];
-        if (list->items[i].kind != KIND_ARCHIVE) continue;
+        char nested_destination[MAX_PATH_LEN];
+        const char *base;
+        int depth;
+        size_t first_new;
+        size_t j;
+
+        if (list->items[i].kind != KIND_ARCHIVE || list->items[i].state != STATE_INCOMING) continue;
+        depth = list->items[i].archive_depth;
+        if (depth >= MAX_ARCHIVE_DEPTH) {
+            log_message("WARNING", "Archive '%s' is nested more than %d levels deep; copying it as it is",
+                        list->items[i].src_path, MAX_ARCHIVE_DEPTH);
+            continue;
+        }
         if (extract_archive(&list->items[i], directory, sizeof(directory)) != 0) {
             (*failures)++;
             continue;
         }
-        extracted++;
-        if (!source_is_dir) {
-            char nested_destination[MAX_PATH_LEN];
-            const char *base = strrchr(directory, '/');
-            if (path_join(nested_destination, sizeof(nested_destination), config->dst_dir,
-                          base == NULL ? directory : base + 1) == 0) {
-                scan_directory(directory, nested_destination, config, list);
-            }
-            return;
+        base = strrchr(directory, '/');
+        if (path_join(nested_destination, sizeof(nested_destination), list->items[i].dst_dir,
+                      base == NULL ? directory : base + 1) != 0) {
+            log_message("ERROR", "Destination path is too long for '%s'", directory);
+            (*failures)++;
+            continue;
         }
-    }
-    if (extracted > 0 && source_is_dir && !terminate_requested) {
-        free_items(list);
-        scan_directory(config->src_dir, config->dst_dir, config, list);
-        for (i = 0; i < list->count; i++) {
-            if (list->items[i].kind == KIND_ARCHIVE) list->items[i].state = STATE_UNZIPPED;
-        }
+        /* A folder left by an earlier run may already have been scanned. */
+        i -= remove_items_under(list, directory, i);
+        first_new = list->count;
+        scan_directory(directory, nested_destination, config, list);
+        for (j = first_new; j < list->count; j++) list->items[j].archive_depth = depth + 1;
     }
 }
 
@@ -1888,49 +2057,216 @@ static int print_job_done(const struct timespec *started_at)
     return 0;
 }
 
-static void remove_empty_source_directories(const char *directory, int remove_current)
+/*
+ * Remove every empty directory below root (root itself stays). Directories
+ * are collected first and removed deepest first, without recursion.
+ */
+static void remove_empty_source_directories(const char *root)
 {
-    DIR *dir = opendir(directory);
-    struct dirent *entry;
+    PathStack pending = {0};
+    PathStack found = {0};
     char child_path[MAX_PATH_LEN];
+    size_t i;
 
-    if (dir == NULL) {
-        log_message("WARNING", "Unable to inspect source directory '%s': %s",
-                    directory, strerror(errno));
-        return;
-    }
-    while ((entry = readdir(dir)) != NULL) {
-        struct stat info;
+    path_stack_push(&pending, root);
+    while (pending.count > 0) {
+        char *directory = pending.paths[--pending.count];
+        DIR *dir = opendir(directory);
+        struct dirent *entry;
 
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
-        if (path_join(child_path, sizeof(child_path), directory, entry->d_name) != 0) {
-            log_message("WARNING", "Source path is too long under '%s'", directory);
+        if (dir == NULL) {
+            log_message("WARNING", "Unable to inspect source directory '%s': %s",
+                        directory, strerror(errno));
+            free(directory);
             continue;
         }
-        if (lstat(child_path, &info) != 0) {
-            log_message("WARNING", "Unable to inspect '%s': %s",
-                        child_path, strerror(errno));
-            continue;
+        while ((entry = readdir(dir)) != NULL) {
+            struct stat info;
+
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+            if (path_join(child_path, sizeof(child_path), directory, entry->d_name) != 0) {
+                log_message("WARNING", "Source path is too long under '%s'", directory);
+                continue;
+            }
+            if (lstat(child_path, &info) != 0) {
+                log_message("WARNING", "Unable to inspect '%s': %s",
+                            child_path, strerror(errno));
+                continue;
+            }
+            if (S_ISDIR(info.st_mode)) {
+                path_stack_push(&pending, child_path);
+                path_stack_push(&found, child_path);
+            }
         }
-        if (S_ISDIR(info.st_mode)) {
-            remove_empty_source_directories(child_path, 1);
+        if (closedir(dir) != 0) {
+            log_message("WARNING", "Unable to finish inspecting source directory '%s': %s",
+                        directory, strerror(errno));
+        }
+        free(directory);
+    }
+    /* Every directory was found after its parent, so going backwards removes children first. */
+    for (i = found.count; i > 0; i--) {
+        const char *directory = found.paths[i - 1];
+        if (rmdir(directory) == 0) {
+            log_message("INFO", "Removed empty source directory '%s'", directory);
+        } else if (errno != ENOTEMPTY && errno != EEXIST && errno != ENOENT) {
+            log_message("WARNING", "Unable to remove empty source directory '%s': %s",
+                        directory, strerror(errno));
         }
     }
-    if (closedir(dir) != 0) {
-        log_message("WARNING", "Unable to finish inspecting source directory '%s': %s",
-                    directory, strerror(errno));
-    }
-    if (remove_current && rmdir(directory) == 0) {
-        log_message("INFO", "Removed empty source directory '%s'", directory);
-    } else if (remove_current && errno != ENOTEMPTY && errno != EEXIST && errno != ENOENT) {
-        log_message("WARNING", "Unable to remove empty source directory '%s': %s",
-                    directory, strerror(errno));
-    }
+    path_stack_free(&pending);
+    path_stack_free(&found);
 }
 
-static void unlink_source_if_requested(Item *item, int unlink_sources)
+/*
+ * Run argv and keep the first out_size - 1 bytes of its standard output.
+ * Standard error is discarded. Returns the exit status, or -1.
+ */
+static int run_capture(char *const argv[], char *out, size_t out_size)
 {
-    if (!unlink_sources || item->state != STATE_OUTGOING) return;
+    int pipe_fds[2];
+    pid_t child;
+    size_t used = 0;
+    int status;
+
+    out[0] = '\0';
+    if (pipe(pipe_fds) != 0) return -1;
+    child = fork();
+    if (child < 0) {
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+        return -1;
+    }
+    if (child == 0) {
+        int null_fd = open("/dev/null", O_RDWR);
+        close(pipe_fds[0]);
+        if (null_fd >= 0) {
+            dup2(null_fd, STDIN_FILENO);
+            dup2(null_fd, STDERR_FILENO);
+            if (null_fd > STDERR_FILENO) close(null_fd);
+        }
+        if (dup2(pipe_fds[1], STDOUT_FILENO) < 0) _exit(127);
+        close(pipe_fds[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pipe_fds[1]);
+    active_child = child;
+    if (terminate_requested) kill(child, SIGTERM);
+    for (;;) {
+        char chunk[512];
+        ssize_t count = read(pipe_fds[0], chunk, sizeof(chunk));
+        if (count == 0) break;
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (used < out_size - 1) {
+            size_t take = (size_t)count;
+            if (take > out_size - 1 - used) take = out_size - 1 - used;
+            memcpy(out + used, chunk, take);
+            used += take;
+        }
+    }
+    out[used] = '\0';
+    close(pipe_fds[0]);
+    while (waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR) {
+            active_child = -1;
+            return -1;
+        }
+    }
+    active_child = -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/*
+ * Duration of a media file in seconds, read with ffprobe. Returns 0 on
+ * success, 1 when ffprobe is not installed and -1 when the file has no
+ * readable duration.
+ */
+static int media_duration(const char *path, double *seconds)
+{
+    char output[128];
+    char *end;
+    char *argv[] = {"ffprobe", "-v", "error", "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1", (char *)path, NULL};
+    int status = run_capture(argv, output, sizeof(output));
+
+    if (status == 127) return 1;
+    if (status != 0) return -1;
+    errno = 0;
+    *seconds = strtod(output, &end);
+    if (errno != 0 || end == output || *seconds <= 0.0) return -1;
+    return 0;
+}
+
+/*
+ * Before a source is deleted, check that its output is really there: not
+ * empty, a copy of the same size, and for videos (when ffprobe is
+ * installed) a duration within 3% or 2 seconds of the source.
+ */
+static int verify_output(const Item *item)
+{
+    struct stat info;
+
+    if (lstat(item->dst_path, &info) != 0 || !S_ISREG(info.st_mode)) {
+        log_message("ERROR", "Output '%s' is missing", item->dst_path);
+        return -1;
+    }
+    if (info.st_size == 0 && item->incoming_size > 0) {
+        log_message("ERROR", "Output '%s' is empty", item->dst_path);
+        return -1;
+    }
+    if ((item->kind == KIND_OTHER || item->kind == KIND_ARCHIVE) &&
+        info.st_size != item->incoming_size) {
+        log_message("ERROR", "Copy '%s' is %lld bytes but its source is %lld bytes",
+                    item->dst_path, (long long)info.st_size, (long long)item->incoming_size);
+        return -1;
+    }
+    if (item->kind == KIND_VIDEO) {
+        static int ffprobe_missing_reported;
+        double source_seconds = 0.0;
+        double output_seconds = 0.0;
+        int source_result = media_duration(item->src_path, &source_seconds);
+        int output_result;
+
+        if (source_result == 1) {
+            if (!ffprobe_missing_reported) {
+                log_message("WARNING", "ffprobe is not installed; video durations are not checked before sources are deleted");
+                ffprobe_missing_reported = 1;
+            }
+            return 0;
+        }
+        output_result = media_duration(item->dst_path, &output_seconds);
+        if (output_result != 0) {
+            log_message("ERROR", "Output '%s' has no readable duration", item->dst_path);
+            return -1;
+        }
+        if (source_result == 0) {
+            double difference = output_seconds - source_seconds;
+            double allowed = source_seconds * 0.03;
+            if (difference < 0) difference = -difference;
+            if (allowed < 2.0) allowed = 2.0;
+            if (difference > allowed) {
+                log_message("ERROR", "Output '%s' lasts %.1f s but its source lasts %.1f s",
+                            item->dst_path, output_seconds, source_seconds);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Returns -1 when the source was kept because its output did not check out. */
+static int unlink_source_if_requested(Item *item, int unlink_sources)
+{
+    if (!unlink_sources || item->state != STATE_OUTGOING) return 0;
+    if (verify_output(item) != 0) {
+        log_message("ERROR", "Keeping source '%s' because its output did not pass the check",
+                    item->src_path);
+        return -1;
+    }
     if (unlink(item->src_path) == 0) {
         item->state = STATE_DELETED;
         printf("✓ Unlinked successfully: %s\n", item->src_path);
@@ -1940,6 +2276,7 @@ static void unlink_source_if_requested(Item *item, int unlink_sources)
         log_message("ERROR", "Unable to unlink source file '%s': %s",
                     item->src_path, strerror(errno));
     }
+    return 0;
 }
 
 static void print_process_start(const Config *config)
@@ -2601,7 +2938,7 @@ int main(int argc, char **argv)
             }
             image_index++;
             print_progressbar(image_index, image_count);
-            unlink_source_if_requested(item, unlink_sources);
+            if (unlink_source_if_requested(item, unlink_sources) != 0) failures++;
         }
         if (print_job_done(&image_started_at) != 0) {
             free_items(&list);
@@ -2644,9 +2981,10 @@ int main(int argc, char **argv)
                 printf("\n[%zu/%zu] Encoding: %s\n", video_index, video_count, item->name);
                 fflush(stdout);
                 if (process_video(item, &config) != 0) failures++;
-            } else if (item->kind == KIND_ARCHIVE) {
+            } else if (item->kind == KIND_ARCHIVE && item->state == STATE_UNZIPPED) {
                 /* Already extracted while building the list. */
             } else if (item->state == STATE_INCOMING) {
+                /* Other files, and archives that were not extracted, are copied as they are. */
                 char output_path[MAX_PATH_LEN];
                 struct stat info;
                 if (mkdir_p(item->dst_dir) != 0) {
@@ -2671,7 +3009,7 @@ int main(int argc, char **argv)
                 }
                 item->processing_seconds = elapsed_seconds(&item_started_at, &item_completed_at);
             }
-            unlink_source_if_requested(item, unlink_sources);
+            if (unlink_source_if_requested(item, unlink_sources) != 0) failures++;
         }
         if (video_jobs > 1 && !terminate_requested) {
             failures += run_video_pool(&list, &config, video_jobs, video_count, unlink_sources);
@@ -2692,7 +3030,7 @@ int main(int argc, char **argv)
         }
     }
     if (unlink_sources && source_root != NULL) {
-        remove_empty_source_directories(source_root, 0);
+        remove_empty_source_directories(source_root);
     }
     {
         off_t incoming = 0, outgoing = 0;

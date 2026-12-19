@@ -1306,14 +1306,58 @@ static void mark_outgoing(Item *item, const char *output_path, off_t size)
     set_string(&item->dst_path, output_path);
 }
 
+/*
+ * Resource limits for ImageMagick, so a crafted image (a "decompression
+ * bomb") fails instead of exhausting memory, disk or time.
+ */
+static const char *const image_limits[][2] = {
+    {"memory", "2GiB"}, {"map", "4GiB"}, {"disk", "16GiB"},
+    {"width", "64KP"}, {"height", "64KP"}, {"area", "1GP"}, {"time", "600"},
+};
+
+/*
+ * The input argument for ImageMagick: the path with an explicit decoder
+ * taken from the file extension, e.g. "jpeg:/in/photo.jpg". Without it
+ * ImageMagick picks the decoder from the file's content, so a .jpg that is
+ * really SVG, PostScript or PDF would reach those decoders (and Ghostscript).
+ */
+static int image_input_argument(const char *path, const char *extension,
+                                char *out, size_t out_size)
+{
+    char coder[16];
+    size_t length = 0;
+    const char *cursor = extension[0] == '.' ? extension + 1 : extension;
+    int written;
+
+    if (*cursor == '\0') return -1;
+    for (; *cursor != '\0'; cursor++) {
+        unsigned char character = (unsigned char)*cursor;
+        if (length + 1 >= sizeof(coder)) return -1;
+        if (character >= 'A' && character <= 'Z') character = (unsigned char)(character - 'A' + 'a');
+        if (!((character >= 'a' && character <= 'z') || (character >= '0' && character <= '9'))) return -1;
+        coder[length++] = (char)character;
+    }
+    coder[length] = '\0';
+    if (strcmp(coder, "jpg") == 0 || strcmp(coder, "jpe") == 0 || strcmp(coder, "jfif") == 0) {
+        snprintf(coder, sizeof(coder), "jpeg");
+    } else if (strcmp(coder, "tif") == 0) {
+        snprintf(coder, sizeof(coder), "tiff");
+    }
+    written = snprintf(out, out_size, "%s:%s", coder, path);
+    return written >= 0 && (size_t)written < out_size ? 0 : -1;
+}
+
 static int process_image(Item *item, const Config *config)
 {
     char output_path[MAX_PATH_LEN];
     char temporary_path[MAX_PATH_LEN];
     char quality[16];
+    char input[MAX_PATH_LEN + 32];
     struct stat info;
-    char *argv[8];
+    char *argv[32];
     int argc = 0;
+    size_t limit;
+    int status;
 
     if (!config->image_enabled) return 0;
     if (require_regular_file(item->src_path, "image source", &info) != 0) return -1;
@@ -1328,23 +1372,36 @@ static int process_image(Item *item, const Config *config)
         log_message("ERROR", "Output path is too long for '%s'", item->src_path);
         return -1;
     }
+    if (image_input_argument(item->src_path, item->extension, input, sizeof(input)) != 0) {
+        log_message("ERROR", "Unable to name an ImageMagick decoder for '%s'", item->src_path);
+        return -1;
+    }
     snprintf(quality, sizeof(quality), "%d", config->output_quality);
     argv[argc++] = "magick";
-    argv[argc++] = item->src_path;
+    for (limit = 0; limit < sizeof(image_limits) / sizeof(image_limits[0]); limit++) {
+        argv[argc++] = "-limit";
+        argv[argc++] = (char *)image_limits[limit][0];
+        argv[argc++] = (char *)image_limits[limit][1];
+    }
+    argv[argc++] = input;
     argv[argc++] = "-quality";
     argv[argc++] = quality;
     if (config->remove_all_exif) argv[argc++] = "-strip";
     argv[argc++] = temporary_path;
     argv[argc] = NULL;
-    if (run_process(argv) != 0) {
+    status = run_process(argv);
+    if (status == 127 && !terminate_requested) {
+        /* ImageMagick 6 has no magick command. */
         discard_output(temporary_path);
-        if (terminate_requested) return -1;
         argv[0] = "convert";
-        if (run_process(argv) != 0) {
-            discard_output(temporary_path);
-            log_message("ERROR", "Image conversion failed for '%s' (install ImageMagick)", item->src_path);
-            return -1;
-        }
+        status = run_process(argv);
+    }
+    if (status != 0) {
+        discard_output(temporary_path);
+        log_message("ERROR", status == 127 ?
+                    "Image conversion failed for '%s' (install ImageMagick)" :
+                    "Image conversion failed for '%s'", item->src_path);
+        return -1;
     }
     if (require_regular_file(temporary_path, "image output", &info) != 0) {
         discard_output(temporary_path);

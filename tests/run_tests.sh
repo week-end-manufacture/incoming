@@ -20,10 +20,19 @@ check() { if eval "$2"; then pass; else fail "$1"; fi; }
 FAKEBIN="$WORK/fakebin"
 mkdir -p "$FAKEBIN"
 
-# magick SRC -quality Q [-strip] OUT : copy SRC to OUT, or fail on demand.
+# magick [-limit NAME VALUE]... CODER:SRC -quality Q [-strip] OUT : copy SRC to
+# OUT, or fail on demand. The input must carry an explicit decoder prefix.
+# Each call appends its name and arguments to $MAGICK_ARGS; with
+# FAKE_NO_MAGICK set, magick behaves as if it were not installed.
 cat > "$FAKEBIN/magick" <<'EOF'
 #!/bin/sh
-src=$1
+name=${0##*/}
+[ "$name" = magick ] && [ -n "${FAKE_NO_MAGICK:-}" ] && exit 127
+echo "$name $*" >> "${MAGICK_ARGS:-/dev/null}"
+src=
+for arg; do case "$arg" in *:*) src=$arg; break ;; esac; done
+[ -n "$src" ] || { echo "no decoder prefix" >&2; exit 2; }
+src=${src#*:}
 for out; do :; done
 case "${src##*/}" in broken*) printf partial > "$out"; exit 1 ;; esac
 cp "$src" "$out"
@@ -72,7 +81,8 @@ EOF
 chmod +x "$FAKEBIN"/*
 
 PATH="$FAKEBIN:$PATH"
-export PATH
+MAGICK_ARGS="$WORK/magick.args"
+export PATH MAGICK_ARGS
 
 new_home() {
     HOME="$WORK/home-$1"
@@ -419,6 +429,23 @@ run -u -i "$T/in" -o "$T/out"; status=$?
 check "exit status 0" '[ $status -eq 0 ]'
 check "deep file copied" '[ -n "$(find "$T/out" -name deep.txt)" ]'
 check "deep empty folders removed" '[ ! -e "$T/in/a" ]'
+
+echo "ImageMagick gets an explicit decoder and resource limits"
+new_home imdecoder
+T="$WORK/imdecoder"; mkdir -p "$T/in"
+echo a > "$T/in/a.JPG"; echo b > "$T/in/b.png"; echo c > "$T/in/c.tif"; echo x > "$T/in/broken.png"
+: > "$MAGICK_ARGS"
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 1 (one broken image)" '[ $status -eq 1 ]'
+check "jpg decoded as jpeg" 'grep -q "jpeg:$T/in/a.JPG" "$MAGICK_ARGS"'
+check "png decoded as png" 'grep -q "png:$T/in/b.png" "$MAGICK_ARGS"'
+check "tif decoded as tiff" 'grep -q "tiff:$T/in/c.tif" "$MAGICK_ARGS"'
+check "memory limit passed" 'grep -q -- "-limit memory 2GiB" "$MAGICK_ARGS"'
+check "failed image not retried with convert" '[ "$(grep -c broken "$MAGICK_ARGS")" -eq 1 ]'
+: > "$MAGICK_ARGS"
+(FAKE_NO_MAGICK=1; export FAKE_NO_MAGICK; run -i "$T/in" -o "$T/out-im6"); status=$?
+check "without magick: convert is used" 'grep -q "^convert .*png:$T/in/b.png" "$MAGICK_ARGS"'
+check "without magick: image converted" '[ -f "$T/out-im6/b.jpg" ]'
 
 echo "--dummy writes placeholders only"
 new_home dummy

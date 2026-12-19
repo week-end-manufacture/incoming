@@ -87,6 +87,8 @@ typedef struct {
     int video_max_jobs;
     int process_hidden;
     int create_log_dst_dir;
+    int image_jobs;          /* 0: auto */
+    int image_single_thread; /* set while images convert in parallel */
 } Config;
 
 typedef struct {
@@ -563,6 +565,31 @@ static int copy_file(const char *source, char *destination)
         return -1;
     }
     return commit_output(temporary_path, destination);
+}
+
+/*
+ * With --unlink, a file that is only copied can simply be moved when the
+ * destination is on the same volume: instant, and no second copy on disk.
+ * Returns -1 (and leaves the source alone) when that is not possible, so the
+ * caller copies instead.
+ */
+static int move_file(const char *source, const char *destination)
+{
+    struct stat source_info;
+    struct stat destination_info;
+    char directory[MAX_PATH_LEN];
+    char *slash;
+
+    if (lstat(source, &source_info) != 0 || !S_ISREG(source_info.st_mode)) return -1;
+    snprintf(directory, sizeof(directory), "%s", destination);
+    slash = strrchr(directory, '/');
+    if (slash == NULL) snprintf(directory, sizeof(directory), ".");
+    else if (slash == directory) slash[1] = '\0';
+    else *slash = '\0';
+    if (stat(directory, &destination_info) != 0 || destination_info.st_dev != source_info.st_dev) {
+        return -1;
+    }
+    return rename_no_replace(source, destination);
 }
 
 static int write_dummy_file(const char *desired)
@@ -1320,6 +1347,16 @@ static int apply_preset_file(Config *config, const char *path)
         log_message("WARNING", "Image output_ext is missing or empty in preset; using .jpg");
     }
     {
+        int jobs = config->image_jobs;
+        int result = setting_int_in_object(preset, "image_process", "parallel_jobs", &jobs);
+        if (result == 0 && jobs <= MAX_VIDEO_JOBS) {
+            config->image_jobs = jobs;
+        } else if (result != 1) {
+            log_message("WARNING", "image_process.parallel_jobs must be 0 (auto) to %d; using %d",
+                        MAX_VIDEO_JOBS, config->image_jobs);
+        }
+    }
+    {
         int result = setting_int_in_object(preset, "image_process",
                                            "output_quality",
                                            &config->output_quality);
@@ -1654,19 +1691,16 @@ static int image_input_argument(const char *path, const char *extension,
     return written >= 0 && (size_t)written < out_size ? 0 : -1;
 }
 
-static int process_image(Item *item, const Config *config)
+/*
+ * Check the source, create the destination directory and pick the final and
+ * temporary output paths. Returns 1 when image conversion is off.
+ */
+static int prepare_image(Item *item, const Config *config,
+                         char *output_path, char *temporary_path)
 {
-    char output_path[MAX_PATH_LEN];
-    char temporary_path[MAX_PATH_LEN];
-    char quality[16];
-    char input[MAX_PATH_LEN + 32];
     struct stat info;
-    char *argv[32];
-    int argc = 0;
-    size_t limit;
-    int status;
 
-    if (!config->image_enabled) return 0;
+    if (!config->image_enabled) return 1;
     if (require_regular_file(item->src_path, "image source", &info) != 0) return -1;
     if (mkdir_p(item->dst_dir) != 0) {
         log_message("ERROR", "Unable to create destination directory '%s': %s",
@@ -1674,11 +1708,28 @@ static int process_image(Item *item, const Config *config)
         return -1;
     }
     if (converted_output_path(item->dst_dir, item->name, config->output_image_ext,
-                              output_path, sizeof(output_path)) != 0 ||
-        temporary_output_path(output_path, temporary_path, sizeof(temporary_path)) != 0) {
+                              output_path, MAX_PATH_LEN) != 0 ||
+        temporary_output_path(output_path, temporary_path, MAX_PATH_LEN) != 0) {
         log_message("ERROR", "Output path is too long for '%s'", item->src_path);
         return -1;
     }
+    return 0;
+}
+
+/*
+ * Convert one image into temporary_path (ImageMagick, then exiftool when
+ * only GPS data is to go). Runs in the main process or in an image worker,
+ * so it only writes the temporary file and the log.
+ */
+static int convert_image(const Item *item, const Config *config, const char *temporary_path)
+{
+    char quality[16];
+    char input[MAX_PATH_LEN + 32];
+    char *argv[40];
+    int argc = 0;
+    size_t limit;
+    int status;
+
     if (image_input_argument(item->src_path, item->extension, input, sizeof(input)) != 0) {
         log_message("ERROR", "Unable to name an ImageMagick decoder for '%s'", item->src_path);
         return -1;
@@ -1690,6 +1741,12 @@ static int process_image(Item *item, const Config *config)
         argv[argc++] = (char *)image_limits[limit][0];
         argv[argc++] = (char *)image_limits[limit][1];
     }
+    if (config->image_single_thread) {
+        /* Several images convert at once; one thread each avoids oversubscribing the cores. */
+        argv[argc++] = "-limit";
+        argv[argc++] = "thread";
+        argv[argc++] = "1";
+    }
     argv[argc++] = input;
     /* Turn the pixels upright and reset the EXIF orientation, so removing EXIF never leaves a photo sideways. */
     argv[argc++] = "-auto-orient";
@@ -1700,7 +1757,7 @@ static int process_image(Item *item, const Config *config)
         argv[argc++] = "+profile";
         argv[argc++] = "!icc,*";
     }
-    argv[argc++] = temporary_path;
+    argv[argc++] = (char *)temporary_path;
     argv[argc] = NULL;
     status = run_process(argv);
     if (status == 127 && !terminate_requested) {
@@ -1718,13 +1775,25 @@ static int process_image(Item *item, const Config *config)
     }
     if (config->remove_gps_exif && !config->remove_all_exif) {
         char *gps_argv[] = {"exiftool", "-q", "-q", "-overwrite_original",
-                            "-gps:all=", "-xmp:gps*=", temporary_path, NULL};
+                            "-gps:all=", "-xmp:gps*=", (char *)temporary_path, NULL};
         if (run_process(gps_argv) != 0) {
             discard_output(temporary_path);
             log_message("ERROR", "Unable to remove GPS data from '%s'; it was not written",
                         item->src_path);
             return -1;
         }
+    }
+    return 0;
+}
+
+/* Move a finished image into place, or throw away a failed one. */
+static int finish_image(Item *item, char *output_path, const char *temporary_path, int result)
+{
+    struct stat info;
+
+    if (result != 0) {
+        discard_output(temporary_path);
+        return -1;
     }
     if (require_regular_file(temporary_path, "image output", &info) != 0) {
         discard_output(temporary_path);
@@ -1733,6 +1802,17 @@ static int process_image(Item *item, const Config *config)
     if (commit_output(temporary_path, output_path) != 0) return -1;
     mark_outgoing(item, output_path, info.st_size);
     return 0;
+}
+
+static int process_image(Item *item, const Config *config)
+{
+    char output_path[MAX_PATH_LEN];
+    char temporary_path[MAX_PATH_LEN];
+    int prepared = prepare_image(item, config, output_path, temporary_path);
+
+    if (prepared != 0) return prepared > 0 ? 0 : -1;
+    return finish_image(item, output_path, temporary_path,
+                        convert_image(item, config, temporary_path));
 }
 
 /*
@@ -1960,6 +2040,146 @@ static int decide_video_jobs(const Config *config, size_t video_count,
     if (video_count > 0 && (size_t)jobs > video_count) jobs = (int)video_count;
     if (jobs < 1) jobs = 1;
     return jobs;
+}
+
+/* ---- concurrent image conversion ---------------------------------------- */
+
+static void print_progressbar(size_t iteration, size_t total);
+
+/*
+ * How many images convert at once: image_process.parallel_jobs or
+ * --image_jobs, or by default one per performance core, at most one per GB
+ * of memory, 16 and the number of images.
+ */
+static int decide_image_jobs(const Config *config, size_t image_count, char *reason, size_t reason_size)
+{
+    int jobs;
+
+    if (config->image_jobs > 0) {
+        jobs = config->image_jobs;
+        snprintf(reason, reason_size, "fixed %d", jobs);
+    } else {
+        long long memory = physical_memory_bytes();
+        int memory_limit = memory > 0 ? (int)(memory / (1024LL * 1024 * 1024)) : MAX_VIDEO_JOBS;
+        int cores = count_performance_cores();
+        jobs = cores;
+        if (memory_limit < 1) memory_limit = 1;
+        if (jobs > memory_limit) jobs = memory_limit;
+        snprintf(reason, reason_size, "auto: %d performance cores, memory limit %d", cores, memory_limit);
+    }
+    if (jobs > MAX_VIDEO_JOBS) jobs = MAX_VIDEO_JOBS;
+    if (image_count > 0 && (size_t)jobs > image_count) jobs = (int)image_count;
+    if (jobs < 1) jobs = 1;
+    return jobs;
+}
+
+typedef struct {
+    Item *item;
+    pid_t pid;
+    char output_path[MAX_PATH_LEN];
+    char temporary_path[MAX_PATH_LEN];
+    struct timespec started_at;
+} ImageJob;
+
+/*
+ * Convert every image in list with up to `jobs` worker processes. The main
+ * process picks the output names (so two images never get the same one) and
+ * moves each result into place; a worker only runs the converters into its
+ * temporary file. Returns the number of failed images.
+ */
+static size_t run_image_pool(ItemList *list, const Config *config, int jobs,
+                             size_t image_count, int unlink_sources)
+{
+    ImageJob pool[MAX_VIDEO_JOBS];
+    size_t next = 0;
+    size_t done = 0;
+    size_t failures = 0;
+    int active = 0;
+    int slot;
+
+    for (slot = 0; slot < MAX_VIDEO_JOBS; slot++) {
+        pool[slot].pid = -1;
+        active_video_children[slot] = -1;
+    }
+    for (;;) {
+        pid_t finished;
+        int status;
+
+        while (active < jobs && !terminate_requested && next < list->count) {
+            Item *item = &list->items[next++];
+            ImageJob *job = NULL;
+            pid_t child;
+            int prepared;
+
+            if (item->kind != KIND_IMAGE) continue;
+            for (slot = 0; slot < jobs; slot++) {
+                if (pool[slot].pid <= 0) {
+                    job = &pool[slot];
+                    break;
+                }
+            }
+            if (job == NULL) break;
+            job->item = item;
+            prepared = prepare_image(item, config, job->output_path, job->temporary_path);
+            if (prepared != 0 || get_monotonic_time(&job->started_at) != 0) {
+                if (prepared < 0) failures++;
+                done++;
+                print_progressbar(done, image_count);
+                continue;
+            }
+            fflush(stdout);
+            fflush(stderr);
+            if (log_file != NULL) fflush(log_file);
+            child = fork();
+            if (child < 0) {
+                log_message("ERROR", "Unable to start an image worker for '%s': %s",
+                            item->src_path, strerror(errno));
+                finish_image(item, job->output_path, job->temporary_path, -1);
+                failures++;
+                done++;
+                continue;
+            }
+            if (child == 0) {
+                int i;
+                /* The worker's own converter is the only child it must stop on a signal. */
+                for (i = 0; i < MAX_VIDEO_JOBS; i++) active_video_children[i] = -1;
+                _exit(convert_image(item, config, job->temporary_path) == 0 ? 0 : 1);
+            }
+            job->pid = child;
+            active_video_children[slot] = child;
+            if (terminate_requested) kill(child, SIGTERM);
+            active++;
+        }
+        if (active == 0) break;
+
+        finished = waitpid(-1, &status, 0);
+        if (finished < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (slot = 0; slot < jobs; slot++) {
+            ImageJob *job = &pool[slot];
+            struct timespec completed_at;
+            int result;
+
+            if (job->pid != finished) continue;
+            job->pid = -1;
+            active_video_children[slot] = -1;
+            active--;
+            result = WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+            if (finish_image(job->item, job->output_path, job->temporary_path, result) != 0) {
+                failures++;
+            }
+            if (job->item->outgoing_completed && get_monotonic_time(&completed_at) == 0) {
+                job->item->processing_seconds = elapsed_seconds(&job->started_at, &completed_at);
+            }
+            done++;
+            print_progressbar(done, image_count);
+            if (unlink_source_if_requested(job->item, unlink_sources) != 0) failures++;
+            break;
+        }
+    }
+    return failures;
 }
 
 /* Bounded copy of a HandBrake status line (snprintf trips -Wrestrict here). */
@@ -3260,6 +3480,7 @@ static void print_usage(void)
     puts("  -d, --dummy               Create dummy files");
     puts("  -u, --unlink              Delete processed source files");
     puts("  -j, --video_jobs N|auto   Videos converted at once (default: preset)");
+    puts("  -J, --image_jobs N|auto   Images converted at once (default: preset, else auto)");
     puts("  -v, --version             Show version");
     puts("  -h, --help                Show this help");
     printf("\nMade by %s - %s\n", INCOMING_VENDOR, INCOMING_HOMEPAGE);
@@ -3295,6 +3516,7 @@ int main(int argc, char **argv)
     int open_settings = 0;
     const char *user_preset = NULL;
     const char *video_jobs_option = NULL;
+    const char *image_jobs_option = NULL;
     int i;
     struct stat source_info;
     char log_dir[MAX_PATH_LEN];
@@ -3384,6 +3606,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "-u") == 0 || strcmp(argv[i], "--unlink") == 0) unlink_sources = 1;
         else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--settings") == 0) open_settings = 1;
         else if ((strcmp(argv[i], "-j") == 0 || strcmp(argv[i], "--video_jobs") == 0) && i + 1 < argc) video_jobs_option = argv[++i];
+        else if ((strcmp(argv[i], "-J") == 0 || strcmp(argv[i], "--image_jobs") == 0) && i + 1 < argc) image_jobs_option = argv[++i];
         else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) { return 0; }
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { return 0; }
         else { print_usage(); return 2; }
@@ -3495,6 +3718,23 @@ int main(int argc, char **argv)
             if (config.video_max_jobs < config.video_jobs) config.video_max_jobs = config.video_jobs;
         }
     }
+    if (image_jobs_option != NULL) {
+        char *end = NULL;
+        long requested;
+        if (strcmp(image_jobs_option, "auto") == 0) {
+            config.image_jobs = 0;
+        } else {
+            errno = 0;
+            requested = strtol(image_jobs_option, &end, 10);
+            if (errno != 0 || end == image_jobs_option || *end != '\0' ||
+                requested < 1 || requested > MAX_VIDEO_JOBS) {
+                log_message("ERROR", "--image_jobs must be auto or 1-%d", MAX_VIDEO_JOBS);
+                fclose(log_file);
+                return 2;
+            }
+            config.image_jobs = (int)requested;
+        }
+    }
     config.use_handbrake = 1;
     if (config.handbrake_preset[0] != '/' && config.handbrake_preset[0] != '\0') {
         char preset_path[MAX_PATH_LEN];
@@ -3535,10 +3775,21 @@ int main(int argc, char **argv)
             if (log_file != NULL) fclose(log_file);
             return EXIT_FAILURE;
         }
+        int image_jobs;
+        char image_jobs_reason[128];
+
         for (i = 0; (size_t)i < list.count && !terminate_requested; i++) {
             if (list.items[i].kind == KIND_IMAGE) image_count++;
         }
-        for (i = 0; (size_t)i < list.count && !terminate_requested; i++) {
+        image_jobs = decide_image_jobs(&config, image_count, image_jobs_reason, sizeof(image_jobs_reason));
+        if (dummy || !config.image_enabled) image_jobs = 1;
+        if (image_count > 0) log_message("INFO", "Image jobs: %d (%s)", image_jobs, image_jobs_reason);
+        if (image_jobs > 1 && !terminate_requested) {
+            config.image_single_thread = 1;
+            failures += run_image_pool(&list, &config, image_jobs, image_count, unlink_sources);
+            config.image_single_thread = 0;
+        }
+        for (i = 0; (size_t)i < list.count && !terminate_requested && image_jobs == 1; i++) {
             Item *item = &list.items[i];
             struct timespec item_started_at;
             struct timespec item_completed_at;
@@ -3622,6 +3873,14 @@ int main(int argc, char **argv)
                 } else if (reserve_output_path(item->dst_path, output_path, sizeof(output_path)) != 0) {
                     log_message("ERROR", "Output path is too long for '%s'", item->src_path);
                     failures++;
+                } else if (unlink_sources && move_file(item->src_path, output_path) == 0 &&
+                           lstat(output_path, &info) == 0) {
+                    /* Same volume: moved in place of copy + delete; nothing left to unlink. */
+                    mark_outgoing(item, output_path, info.st_size);
+                    item->state = STATE_DELETED;
+                    printf("✓ Moved: %s\n", item->src_path);
+                    fflush(stdout);
+                    log_message("INFO", "Moved source file '%s' to '%s'", item->src_path, output_path);
                 } else if (copy_file(item->src_path, output_path) == 0 &&
                            require_regular_file(output_path, "copied output", &info) == 0) {
                     mark_outgoing(item, output_path, info.st_size);

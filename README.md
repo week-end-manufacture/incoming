@@ -252,6 +252,7 @@ The C implementation reads these preset keys:
 | `process_hidden_files_toggle` | boolean | `true` | Include files and directories whose names start with `.` |
 | `image_process.output_ext` | string | `.jpg` | Image output extension |
 | `image_process.output_quality` | integer | `85` | ImageMagick output quality from `0` to `100` |
+| `image_process.parallel_jobs` | integer | `0` | Images converted at once (1-16); `0` means one per performance core, at most one per GB of memory |
 | `video_process.output_video_ext` | string | `.mp4` | Video output extension |
 | `remove_all_exif_data` | boolean | `false` | Remove EXIF, XMP, IPTC and comments; the colour (ICC) profile is kept |
 | `remove_only_gps_exif_data` | boolean | `false` | Remove only location (GPS) data with `exiftool`; without `exiftool`, all EXIF is removed instead |
@@ -344,6 +345,7 @@ incoming [options]
 | `-d`, `--dummy` | Create dummy files instead of converting or copying |
 | `-u`, `--unlink` | Delete successfully processed source files |
 | `-j N`, `--video_jobs N` | Convert up to `N` videos at once (`auto` uses the preset rules) |
+| `-J N`, `--image_jobs N` | Convert up to `N` images at once (`auto`: one per performance core) |
 | `-v`, `--version` | Print the version |
 | `-h`, `--help` | Print help |
 
@@ -390,6 +392,9 @@ conversion or copy result. Source files are not modified.
 ```sh
 incoming --unlink -i "/Users/you/Incoming" -o "/Users/you/Outgoing"
 ```
+
+A file that is only copied (not converted) is moved instead when the output
+is on the same volume, which is instant and needs no extra space.
 
 Source files are deleted only after successful image conversion, video
 conversion, or ordinary file copying, and only once the output checks out:

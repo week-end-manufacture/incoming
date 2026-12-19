@@ -68,8 +68,21 @@ dir=
 for arg; do case "$arg" in -o*) dir=${arg#-o} ;; esac; done
 [ -n "$dir" ] || { echo "no -o argument" >&2; exit 2; }
 for arg; do last=$arg; done
-cd "$dir" && unzip -q -o "$last"
+cd "$dir" && unzip -q -o "$last" || exit 2
+# An archive named link* also yields a link pointing out of its folder.
+case "${last##*/}" in link*) ln -s / escape ;; esac
 EOF
+# unzip: the real one, except that the listing of an archive named bomb*
+# claims 5 GB of contents.
+REAL_UNZIP=${REAL_UNZIP:-$(command -v unzip)}
+cat > "$FAKEBIN/unzip" <<EOF
+#!/bin/sh
+if [ "\$1" = -Zt ]; then
+    case "\${2##*/}" in bomb*) echo "1 file, 5000000000 bytes uncompressed, 2 bytes compressed:  100.0%"; exit 0 ;; esac
+fi
+exec "$REAL_UNZIP" "\$@"
+EOF
+
 # ffprobe ... FILE : prints a duration. Empty files have none; outputs named
 # trunc* are 3 seconds long, everything else 10.
 cat > "$FAKEBIN/ffprobe" <<'EOF'
@@ -446,6 +459,62 @@ check "failed image not retried with convert" '[ "$(grep -c broken "$MAGICK_ARGS
 (FAKE_NO_MAGICK=1; export FAKE_NO_MAGICK; run -i "$T/in" -o "$T/out-im6"); status=$?
 check "without magick: convert is used" 'grep -q "^convert .*png:$T/in/b.png" "$MAGICK_ARGS"'
 check "without magick: image converted" '[ -f "$T/out-im6/b.jpg" ]'
+
+echo "links inside an archive are removed and never followed"
+new_home ziplink
+T="$WORK/ziplink"; mkdir -p "$T/in" "$T/victim" "$T/mk"
+# a.zip: a link and a plain file. b.zip: a link, then a file "inside" it.
+(cd "$T/mk" && ln -s "$T/victim" evil && echo n > note.txt &&
+ zip -qy "$T/in/a.zip" evil note.txt && zip -qy "$T/in/b.zip" evil && rm evil &&
+ mkdir evil && echo pwned > evil/planted.txt && zip -q "$T/in/b.zip" evil/planted.txt)
+run -i "$T/in" -o "$T/out"
+check "nothing written outside" '[ -z "$(ls "$T/victim")" ]'
+check "extracted link removed" '[ ! -L "$T/in/a_zip/evil" ] && [ ! -L "$T/in/b_zip/evil" ]'
+check "plain file next to the link extracted" '[ -f "$T/out/a_zip/note.txt" ]'
+check "no link in the output" '[ -z "$(find "$T/out" -type l)" ]'
+(cd "$T/mk" && zip -q "$T/in/link.7z" note.txt)
+run -i "$T/in" -o "$T/out-7z"
+check "link from 7z removed" '[ ! -e "$T/in/link_7z/escape" ] && [ ! -L "$T/in/link_7z/escape" ]'
+check "removal logged" 'grep -q "link(s) or special file(s) extracted from" "$WORK/stderr"'
+check "no extraction folder left behind" '[ -z "$(find "$T/in" -name ".ic-extract-*")" ]'
+
+echo "a link left in an earlier extraction folder is replaced, not followed"
+new_home stalelink
+T="$WORK/stalelink"; mkdir -p "$T/in/pack_zip" "$T/victim" "$T/mk/sub"
+ln -s "$T/victim" "$T/in/pack_zip/sub"
+echo x > "$T/mk/sub/x.txt"; (cd "$T/mk" && zip -qr "$T/in/pack.zip" sub)
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "nothing written through the link" '[ -z "$(ls "$T/victim")" ]'
+check "folder extracted in its place" '[ -f "$T/in/pack_zip/sub/x.txt" ] && [ ! -L "$T/in/pack_zip/sub" ]'
+check "extracted file converted" '[ -f "$T/out/pack_zip/sub/x.txt" ]'
+
+echo "a file where the extraction folder goes stops extraction"
+new_home notdir
+T="$WORK/notdir"; mkdir -p "$T/in" "$T/mk"
+echo keep > "$T/in/pack_zip"; echo y > "$T/mk/y.txt"; (cd "$T/mk" && zip -q "$T/in/pack.zip" y.txt)
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 1" '[ $status -eq 1 ]'
+check "file kept" '[ "$(cat "$T/in/pack_zip")" = keep ]'
+check "archive copied instead" 'cmp -s "$T/in/pack.zip" "$T/out/pack.zip"'
+
+echo "zip bombs are refused before extraction"
+new_home zipbomb
+T="$WORK/zipbomb"; mkdir -p "$T/in" "$T/mk"
+echo z > "$T/mk/z.txt"; (cd "$T/mk" && zip -q "$T/in/bomb.zip" z.txt)
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 1" '[ $status -eq 1 ]'
+check "refusal logged" 'grep -q "likely a zip bomb" "$WORK/stderr"'
+check "nothing extracted" '[ ! -e "$T/in/bomb_zip" ]'
+check "archive copied as it is" 'cmp -s "$T/in/bomb.zip" "$T/out/bomb.zip"'
+
+echo "leftover extraction folders are not processed"
+new_home leftover
+T="$WORK/leftover"; mkdir -p "$T/in/.ic-extract-abc123"
+echo l > "$T/in/.ic-extract-abc123/l.txt"; echo k > "$T/in/k.txt"
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "leftover skipped" '[ ! -e "$T/out/.ic-extract-abc123" ]'
 
 echo "--dummy writes placeholders only"
 new_home dummy

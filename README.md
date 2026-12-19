@@ -26,7 +26,10 @@ files to an output directory.
 ## Features
 
 - Recursively process input directories and their subdirectories
-- Convert images with ImageMagick `magick`, retrying with `convert`
+- Convert images with ImageMagick `magick` (or `convert` from ImageMagick 6).
+  The decoder is chosen from the file extension, never from the file's
+  content, so a `.jpg` that is really SVG, PostScript or PDF is rejected, and
+  memory, size and time limits stop oversized or crafted images
 - Convert videos with HandBrakeCLI and a HandBrake preset
 - Extract ZIP, RAR, and 7z archives
 - Copy files with unknown extensions without conversion
@@ -71,8 +74,18 @@ the output directory. The program creates a directory named
 
 Archives are extracted before the input is scanned, so their contents are
 converted or copied in the same run (to `<output>/<filename>_zip/...`).
-Extraction never asks for input; files left by an earlier extraction are
-overwritten.
+Extraction never asks for input. Each archive is first extracted into a new,
+hidden `.ic-extract-*` folder; symbolic links, devices and other special files
+are removed there, so nothing extracted can point outside its folder, and only
+then are the files moved into `<filename>_<type>`. Files left there by an
+earlier extraction are replaced, and a link standing where an extracted folder
+goes is replaced by the folder, never followed.
+
+Before a ZIP archive is extracted, its listing is checked: an archive whose
+contents would not fit on the disk, or that expands more than 200 times past
+1 GiB (a "zip bomb"), is not extracted and is copied as it is. Keep `unrar`
+and `7z` up to date: older versions have path traversal bugs (for 7z, install
+the `sevenzip` formula, 7-Zip 25.00 or later).
 
 Archives found inside an extracted archive are extracted too, up to three
 levels deep. An archive nested deeper, or one that fails to extract, is copied
@@ -129,11 +142,14 @@ The required commands depend on the file types being processed.
 On macOS with Homebrew:
 
 ```sh
-brew install imagemagick handbrake p7zip
+brew install imagemagick handbrake sevenzip ffmpeg
 ```
 
 `unzip` is included with macOS. RAR processing requires an `unrar` executable
 to be installed separately.
+
+`ffprobe` (part of `ffmpeg`) is used by `--unlink` to check a converted video's
+duration before its source is deleted.
 
 ## Installation
 

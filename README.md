@@ -176,13 +176,20 @@ Because the Makefile installs to `$(PREFIX)/bin`, explicitly setting
 
 ### Homebrew Formula
 
-The repository includes [Formula/incoming.rb](./Formula/incoming.rb). The
-Formula builds the C program and declares ImageMagick, HandBrake, and p7zip as
-dependencies.
+The Formula lives in the
+[week-end-manufacture/homebrew-incoming](https://github.com/week-end-manufacture/homebrew-incoming)
+tap. It builds the C program and declares ImageMagick, HandBrake, sevenzip and
+ffmpeg as dependencies.
 
 ```sh
-brew install --build-from-source Formula/incoming.rb
+brew tap week-end-manufacture/incoming
+brew trust --formula week-end-manufacture/incoming/incoming
+brew install incoming
 ```
+
+Homebrew refuses formulae from third-party taps until they are trusted, which
+is what `brew trust` does. Older Homebrew versions have no `brew trust`
+command and need only the other two lines.
 
 When installed through the Formula, example configuration files are placed
 under Homebrew's `share/incoming` directory. Copy them before the first run:

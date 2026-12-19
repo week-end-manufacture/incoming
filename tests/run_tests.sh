@@ -470,7 +470,10 @@ T="$WORK/ziplink"; mkdir -p "$T/in" "$T/victim" "$T/mk"
 run -i "$T/in" -o "$T/out"
 check "nothing written outside" '[ -z "$(ls "$T/victim")" ]'
 check "extracted link removed" '[ ! -L "$T/in/a_zip/evil" ] && [ ! -L "$T/in/b_zip/evil" ]'
-check "plain file next to the link extracted" '[ -f "$T/out/a_zip/note.txt" ]'
+# Linux unzip extracts note.txt and the link (which incoming then removes);
+# macOS unzip refuses a link that points outside and fails the archive, which
+# is then copied as it is. Either way nothing is lost.
+check "plain file extracted, or the archive copied" '[ -f "$T/out/a_zip/note.txt" ] || cmp -s "$T/in/a.zip" "$T/out/a.zip"'
 check "no link in the output" '[ -z "$(find "$T/out" -type l)" ]'
 (cd "$T/mk" && zip -q "$T/in/link.7z" note.txt)
 run -i "$T/in" -o "$T/out-7z"

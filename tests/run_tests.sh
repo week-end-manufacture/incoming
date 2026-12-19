@@ -332,8 +332,8 @@ check "exit status 0" '[ $status -eq 0 ]'
 check "file copied" '[ -f "$T/out/solo.txt" ]'
 
 echo "destination inside source is not scanned again"
-new_home nested
-T="$WORK/nested"; mkdir -p "$T/in"
+new_home archnested
+T="$WORK/archnested"; mkdir -p "$T/in"
 echo n > "$T/in/n.txt"
 run -i "$T/in" -o "$T/in/out"
 run -i "$T/in" -o "$T/in/out"; status=$?
@@ -382,6 +382,43 @@ check "existing video kept" '[ "$(cat "$T/out/clip.mp4")" = oldclip ]'
 check "new video written beside it" '[ -f "$T/out/clip (1).mp4" ]'
 run --dummy -i "$T/in" -o "$T/out"; status=$?
 check "dummy keeps existing file" '[ "$(cat "$T/out/note.txt")" = old ]'
+
+echo "archives inside archives are extracted, up to three levels"
+new_home nested
+T="$WORK/nested"; mkdir -p "$T/in" "$T/pack"
+(cd "$T/pack" && echo d4 > deep.txt && zip -q l4.zip deep.txt && zip -q l3.zip l4.zip &&
+ echo n > note.txt && zip -q l2.zip l3.zip note.txt && zip -q "$T/in/l1.zip" l2.zip)
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "second level extracted" '[ -f "$T/out/l1_zip/l2_zip/note.txt" ]'
+check "third level extracted" '[ -d "$T/out/l1_zip/l2_zip/l3_zip" ]'
+check "fourth level copied as it is" '[ -f "$T/out/l1_zip/l2_zip/l3_zip/l4.zip" ]'
+run -i "$T/in" -o "$T/out-again"; status=$?
+check "rerun: exit status 0" '[ $status -eq 0 ]'
+check "rerun: folder from the first run not processed twice" '[ -z "$(find "$T/out-again" -name "* (1)*")" ]'
+run -i "$T/in/l1.zip" -o "$T/out-single"; status=$?
+check "single archive: nested archive extracted" '[ -f "$T/out-single/l1_zip/l2_zip/note.txt" ]'
+
+echo "an archive that fails to extract is copied as it is"
+new_home badzip
+T="$WORK/badzip"; mkdir -p "$T/in"
+echo "not a zip" > "$T/in/bad.zip"
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 1" '[ $status -eq 1 ]'
+check "archive copied" 'cmp -s "$T/in/bad.zip" "$T/out/bad.zip"'
+
+echo "deeply nested folders are walked and cleaned up without recursion"
+new_home deep
+T="$WORK/deep"; d="$T/in"; i=0
+# macOS limits a path to 1024 bytes; Linux allows 4096, enough to have
+# overflowed the old recursive walk.
+if [ "$(uname)" = Linux ]; then levels=1500; else levels=400; fi
+while [ $i -lt $levels ]; do d="$d/a"; i=$((i + 1)); done
+mkdir -p "$d" && echo deep > "$d/deep.txt"
+run -u -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "deep file copied" '[ -n "$(find "$T/out" -name deep.txt)" ]'
+check "deep empty folders removed" '[ ! -e "$T/in/a" ]'
 
 echo "--dummy writes placeholders only"
 new_home dummy

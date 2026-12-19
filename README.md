@@ -74,6 +74,10 @@ converted or copied in the same run (to `<output>/<filename>_zip/...`).
 Extraction never asks for input; files left by an earlier extraction are
 overwritten.
 
+Archives found inside an extracted archive are extracted too, up to three
+levels deep. An archive nested deeper, or one that fails to extract, is copied
+to the output as it is, so nothing in the input is left out.
+
 Set `archive_process.archive_process_toggle` to `false` in the preset to turn
 extraction off. Archives are then copied to the output unchanged, like any
 other file, and no `<filename>_<type>` directory is created. Directories left
@@ -372,9 +376,18 @@ incoming --unlink -i "/Users/you/Incoming" -o "/Users/you/Outgoing"
 ```
 
 Source files are deleted only after successful image conversion, video
-conversion, or ordinary file copying. Successfully extracted archives and
-dummy files are not considered eligible for deletion. Back up important files
-before using this option.
+conversion, or ordinary file copying, and only once the output checks out:
+
+- the output exists and is not empty,
+- a copied file has the same size as its source,
+- a converted video lasts as long as its source (within 3% or 2 seconds),
+  measured with `ffprobe` from FFmpeg. Without `ffprobe` this check is skipped
+  with a warning.
+
+A source whose output fails the check is kept, and the run ends with a
+non-zero exit status. Successfully extracted archives and dummy files are not
+considered eligible for deletion. Back up important files before using this
+option.
 
 ### Process a Single File
 
@@ -408,6 +421,10 @@ leaves a truncated file under the final name. If two inputs in one run would
 produce the same output (for example `photo.png` and `photo.jpg` both become
 `photo.jpg`), the later one is written as `photo (1).jpg` instead of
 overwriting the first.
+
+Files already in the output directory are never replaced either. If
+`photo.jpg` is already there (for example from an earlier run), the new
+output is written as `photo (1).jpg`, then `photo (2).jpg`, and so on.
 
 ## Logs and Errors
 

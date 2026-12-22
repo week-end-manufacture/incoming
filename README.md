@@ -23,6 +23,37 @@ files to an output directory.
 - License: [MIT](./LICENSE)
 - Repository: <https://github.com/week-end-manufacture/incoming>
 
+## Supported Platforms
+
+"Tested" means that GitHub Actions installs the package there on every change
+and converts real images, archives and videos with that system's own tools.
+
+| Platform | CPU | Install with | Images, archives, copies | Videos |
+| --- | --- | --- | --- | --- |
+| macOS | Apple silicon | Homebrew | Yes | Yes, with hardware encoding |
+| Ubuntu 22.04, 24.04, 26.04 | x86_64, arm64 | deb | Tested | Tested |
+| Debian 12, 13 | x86_64, arm64 | deb | Tested | Tested |
+| Fedora 44, 45 | x86_64, arm64 | rpm | Tested | Tested, with HandBrake from RPM Fusion |
+| Arch Linux | x86_64 | pkg.tar.zst | Tested | Tested |
+| Alpine 3.25 | x86_64, arm64 | apk | Tested | Tested |
+| Rocky Linux 9, 10 | x86_64, arm64 | rpm, with EPEL | Tested | No HandBrake package |
+| openSUSE Tumbleweed | x86_64, arm64 | rpm | Tested | Not tested; HandBrake is in Packman |
+| Linux with Homebrew | x86_64, arm64 | Homebrew | Installs; only copying tested | Not tested |
+| Other Linux distributions | x86_64, arm64 | tar.gz | Not tested | Not tested |
+
+Intel Macs, WSL and 32-bit systems are not tested. Windows itself is not
+supported.
+
+Notes on speed and hardware:
+
+- Images convert in parallel on every platform, one per CPU core by default.
+  In a container or a systemd service, only the CPUs and memory that it is
+  allowed to use count.
+- Hardware video encoding (VideoToolbox) is macOS only. On Linux the example
+  preset is encoded in software with x265, which is slower. For an NVIDIA,
+  Intel or AMD encoder, export a preset with that encoder from HandBrake and
+  set `HandBrake_presets_path` to it.
+
 ## Features
 
 - Recursively process input directories and their subdirectories
@@ -65,8 +96,8 @@ configured HandBrake preset.
 ### Archives
 
 - `.zip`: `unzip`
-- `.rar`: `unrar`
-- `.7z`: `7z`
+- `.rar`: `unrar`, or 7-Zip when `unrar` is not installed
+- `.7z`: `7z`, `7zz` or `7za` (7-Zip)
 
 Archives are extracted in the directory containing the source archive, not in
 the output directory. The program creates a directory named
@@ -100,7 +131,7 @@ copied; delete them if they are no longer needed.
 ### Other Files
 
 Files with unsupported extensions are copied without conversion while
-preserving their relative directory structure.
+preserving their relative directory structure, permissions and dates.
 
 ## Requirements
 
@@ -118,9 +149,7 @@ announced by this workflow.
 
 ### Operating System
 
-The program uses POSIX APIs and is intended for macOS or Linux-like systems.
-The `--settings` option uses macOS's `open` command to open the configuration
-directory.
+macOS or Linux; see [Supported Platforms](#supported-platforms).
 
 ### Build Tools
 
@@ -136,8 +165,8 @@ The required commands depend on the file types being processed.
 | Image conversion | `magick` or `convert` (ImageMagick) |
 | Video conversion | `HandBrakeCLI` |
 | ZIP extraction | `unzip` |
-| RAR extraction | `unrar` |
-| 7z extraction | `7z` |
+| RAR extraction | `unrar`, or `7z`/`7zz` with RAR support |
+| 7z extraction | `7z`, `7zz` or `7za` |
 
 On macOS with Homebrew:
 
@@ -145,13 +174,61 @@ On macOS with Homebrew:
 brew install imagemagick handbrake sevenzip ffmpeg
 ```
 
-`unzip` is included with macOS. RAR processing requires an `unrar` executable
-to be installed separately.
+On Debian or Ubuntu:
+
+```sh
+sudo apt install imagemagick handbrake-cli ffmpeg unzip 7zip
+```
+
+`unzip` is included with macOS. For RAR, 7-Zip is used when there is no
+`unrar`; Debian and Ubuntu package its RAR support separately as `7zip-rar`.
 
 `ffprobe` (part of `ffmpeg`) is used by `--unlink` to check a converted video's
 duration before its source is deleted.
 
 ## Installation
+
+### Linux Packages
+
+Every release after 1.1.0 has packages for x86_64 (`amd64`) and arm64 on the
+[Releases](https://github.com/week-end-manufacture/incoming/releases) page.
+Download the one for your distribution and CPU, then run the matching command
+in the download folder:
+
+| Distribution | Command |
+| --- | --- |
+| Debian, Ubuntu | `sudo apt install ./incoming_*.deb` |
+| Fedora, Rocky Linux | `sudo dnf install ./incoming-*.rpm` |
+| openSUSE | `sudo zypper install --allow-unsigned-rpm ./incoming-*.rpm` |
+| Arch Linux | `sudo pacman -U ./incoming-*.pkg.tar.zst` |
+| Alpine | `sudo apk add --allow-untrusted ./incoming_*.apk` |
+| Any other | unpack `incoming-*-linux-*.tar.gz` and copy `incoming` to `/usr/local/bin` |
+
+The program is one statically linked file, so it does not depend on the
+distribution's C library. The packages bring in the converters the
+distribution has. Some do not have all of them:
+
+- Debian, Ubuntu: name the converters as well, because apt can leave out
+  recommended packages without saying so:
+  `sudo apt install ./incoming_*.deb imagemagick handbrake-cli ffmpeg unzip 7zip`
+- Fedora: HandBrake comes from [RPM Fusion](https://rpmfusion.org/Configuration)
+  (free). Enable it, then run
+  `sudo dnf install --allowerasing ./incoming-*.rpm HandBrake-cli`, which also
+  replaces Fedora's reduced `ffmpeg-free` with the full `ffmpeg`.
+- Rocky Linux: run `sudo dnf install epel-release` first, for ImageMagick.
+  There is no HandBrake package, so videos cannot be converted.
+- openSUSE: HandBrake comes from the Packman repository.
+- Alpine: enable the community repository and add `handbrake`.
+
+Then copy the example settings to your home folder:
+
+```sh
+mkdir -p ~/.config/incoming
+cp -Rn /usr/share/incoming/config/* ~/.config/incoming/
+```
+
+The packages are not signed. `SHA256SUMS` on the release page lists their
+checksums. To update, install the package of the newer release.
 
 ### Build from Source
 
@@ -186,6 +263,9 @@ brew tap week-end-manufacture/incoming
 brew trust --formula week-end-manufacture/incoming/incoming
 brew install incoming
 ```
+
+The same commands work on macOS and on
+[Linux](https://docs.brew.sh/Homebrew-on-Linux).
 
 Homebrew refuses formulae from third-party taps until they are trusted, which
 is what `brew trust` does. Older Homebrew versions have no `brew trust`
@@ -293,6 +373,12 @@ later). Decoding, cropping and scaling then run on the media engine together
 with the VideoToolbox encoder; sources VideoToolbox cannot decode fall back to
 software decoding automatically.
 
+VideoToolbox encoders exist only on macOS. Elsewhere, a preset that names one
+(`vt_h264`, `vt_h265`, `vt_h265_10bit`), like the example preset, is encoded
+with `x264`, `x265` or `x265_10bit` instead: encoder preset `fast`, quality 22
+(x264) or 24 (x265). The log says so. The rest of the preset applies as it is,
+and a preset with any other encoder is left alone.
+
 The example HandBrake preset uses the VideoToolbox `speed` encoder preset,
 passes AAC audio through unchanged (other audio is encoded with Apple AAC), and
 turns automatic cropping off.
@@ -339,9 +425,10 @@ command line overrides the preset for one run.
 incoming --settings
 ```
 
-This opens `~/.config/incoming` with macOS's `open` command. Because the
-program loads the configuration before handling this option, copy the example
-configuration first when setting up a new installation.
+This prints the path of `~/.config/incoming` and opens it with `open` (macOS) or
+`xdg-open` (Linux desktops). Because the program loads the configuration before
+handling this option, copy the example configuration first when setting up a
+new installation.
 
 ## Usage
 
@@ -517,6 +604,13 @@ Actions builds with `-Werror` and runs the tests on Linux and macOS, and runs
 them again on Linux under AddressSanitizer (with leak checks) and
 UndefinedBehaviorSanitizer; any sanitizer report fails the build. Actions are
 pinned to commit SHAs, and Dependabot proposes updates to `develop` monthly.
+
+`packaging/build.sh` builds the Linux packages into `dist/` with `musl-gcc` and
+[nFPM](https://nfpm.goreleaser.com/). The `Linux packages` workflow does this
+for x86_64 and arm64, installs the result on each distribution under
+[Supported Platforms](#supported-platforms), converts sample files there, and
+attaches the packages to a GitHub release when it is published. The release
+tag must equal `INCOMING_VERSION` in `src/main.c`.
 
 To run the sanitizer builds locally (GCC on Linux):
 

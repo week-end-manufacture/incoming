@@ -1,0 +1,133 @@
+name: Linux packages
+
+# Builds the deb, rpm, apk and Arch packages and a static binary for x86_64
+# and arm64, installs them on each supported distribution and converts real
+# files there. When a GitHub release is published, the files are attached to it.
+
+on:
+  push:
+    branches: [master, develop]
+  pull_request:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools ffmpeg imagemagick 7zip zip unzip
+          GOBIN="$RUNNER_TEMP/bin" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Build the packages
+        run: sh packaging/build.sh
+      - name: Test the static binary
+        run: sh tests/run_tests.sh "build/linux-${{ matrix.arch }}/incoming"
+      - name: Make sample files
+        run: sh packaging/make-samples.sh "$RUNNER_TEMP/samples"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: samples-${{ matrix.arch }}
+          path: ${{ runner.temp }}/samples/
+          if-no-files-found: error
+
+  install:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        image:
+          - debian:12
+          - debian:13
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - ubuntu:26.04
+          - fedora:44
+          - fedora:45
+          - rockylinux/rockylinux:9
+          - rockylinux/rockylinux:10
+          - opensuse/tumbleweed
+          - alpine:3.25
+        include:
+          - {arch: amd64, image: 'archlinux:latest'} # Arch itself is x86_64 only
+    name: ${{ matrix.image }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages-${{ matrix.arch }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: samples-${{ matrix.arch }}
+          path: samples
+      - name: Install and convert real files
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -o pipefail
+          docker run --rm -v "$PWD:/src:ro" "$IMAGE" \
+            sh /src/packaging/smoke-test.sh /src/dist /src/samples | tee smoke.log
+          {
+            echo "| Distribution | CPU | Images, archives, copies | Videos |"
+            echo "| --- | --- | --- | --- |"
+            sed -n 's/^RESULT //p' smoke.log
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  attach:
+    if: github.event_name == 'release'
+    # Not the install jobs: they ran before the merge, and a distribution's
+    # mirror being down should not keep the files off the release.
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # upload release files
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+      - name: Attach the packages to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          cd dist
+          # The version comes from src/main.c; a tag that differs means a forgotten bump.
+          [ -f "incoming-$TAG-linux-amd64.tar.gz" ] || {
+            echo "::error::Release $TAG does not match the version in src/main.c"; ls; exit 1; }
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" -- *

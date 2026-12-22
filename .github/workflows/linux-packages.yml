@@ -105,7 +105,9 @@ jobs:
 
   attach:
     if: github.event_name == 'release'
-    needs: [build, install]
+    # Not the install jobs: they ran before the merge, and a distribution's
+    # mirror being down should not keep the files off the release.
+    needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

@@ -14,6 +14,9 @@ case "$(uname -m)" in x86_64) deb=amd64; other=x86_64 ;; *) deb=arm64; other=aar
 
 one() { [ -f "$1" ] || { echo "no package: $1" >&2; exit 1; }; echo "$1"; }
 
+# Leave a stalled mirror for the next one instead of waiting for it.
+if [ -f /etc/dnf/dnf.conf ]; then printf 'minrate=200k\ntimeout=15\n' >> /etc/dnf/dnf.conf; fi
+
 case "$ID" in
 debian | ubuntu)
     export DEBIAN_FRONTEND=noninteractive
@@ -33,6 +36,8 @@ rocky | almalinux)
     dnf -y -q install "$(one "$DIST"/incoming-*.$other.rpm)"
     ;;
 opensuse*)
+    # Mirrors are sometimes unreachable for a moment.
+    zypper -n -q refresh || { sleep 20; zypper -n -q refresh; }
     zypper -n -q install --allow-unsigned-rpm --recommends "$(one "$DIST"/incoming-*.$other.rpm)"
     ;;
 arch)
@@ -40,8 +45,7 @@ arch)
     pacman -U --noconfirm --noprogressbar "$(one "$DIST"/incoming-*-$other.pkg.tar.zst)" >/dev/null
     ;;
 alpine)
-    apk add -q --allow-untrusted "$(one "$DIST"/incoming_*_$other.apk)"
-    apk search -e handbrake
+    apk add -q --allow-untrusted "$(one "$DIST"/incoming_*_$other.apk)" handbrake
     ;;
 *) echo "unknown distribution: $ID" >&2; exit 1 ;;
 esac

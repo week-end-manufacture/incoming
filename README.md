@@ -190,7 +190,7 @@ duration before its source is deleted.
 
 ### Linux Packages
 
-Every release from 1.2.0 on has packages for x86_64 (`amd64`) and arm64 on the
+Every release after 1.1.0 has packages for x86_64 (`amd64`) and arm64 on the
 [Releases](https://github.com/week-end-manufacture/incoming/releases) page.
 Download the one for your distribution and CPU, then run the matching command
 in the download folder:

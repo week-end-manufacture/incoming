@@ -426,8 +426,9 @@ incoming --settings
 ```
 
 This prints the path of `~/.config/incoming` and opens it with `open` (macOS) or
-`xdg-open` (Linux desktops). Because the program loads the configuration before handling this option, copy the example
-configuration first when setting up a new installation.
+`xdg-open` (Linux desktops). Because the program loads the configuration before
+handling this option, copy the example configuration first when setting up a
+new installation.
 
 ## Usage
 

@@ -540,13 +540,13 @@ static void copy_metadata(int input, int output)
     struct stat info;
 
     if (fstat(input, &info) != 0) return;
-    if (fchmod(output, info.st_mode & 0777) != 0) errno = 0;
+    (void)fchmod(output, info.st_mode & 0777);
 #if defined(__linux__)
     {
         struct timespec times[2];
         times[0] = info.st_atim;
         times[1] = info.st_mtim;
-        if (futimens(output, times) != 0) errno = 0;
+        (void)futimens(output, times);
     }
 #endif
 }

@@ -8,6 +8,7 @@ set -u
 
 BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/incoming-tests.XXXXXX")
+CONFIG_DIR=$(cd "$(dirname "$0")/../src/config" && pwd)
 PASS=0
 FAIL=0
 trap 'rm -rf "$WORK"' EXIT INT TERM
@@ -342,8 +343,13 @@ set_parallel '"mode":"auto","encode_engines":2,"jobs_per_engine":2'
 reset_handbrake_log
 run -i "$T/in" -o "$T/out2"; status=$?
 check "exit status 0" '[ $status -eq 0 ]'
-check "VideoToolbox encoder: engines x jobs_per_engine" \
-    'log_has "2 encode engines x 2 per engine"'
+if [ "$(uname -s)" = Darwin ]; then
+    check "VideoToolbox encoder: engines x jobs_per_engine" \
+        'log_has "2 encode engines x 2 per engine"'
+else
+    check "VideoToolbox encoder off macOS: one software job" \
+        'log_has "Video jobs: 1 (auto: x265 instead of .vt_h265."'
+fi
 
 echo "invalid --video_jobs is rejected"
 new_home parallelbad
@@ -682,6 +688,89 @@ check "output next to the input" '[ "$(cat "$T/[IC]in/q.txt")" = q ]'
 run; status=$?
 check "no input: exit status 2" '[ $status -eq 2 ]'
 check "no input: says what to do" 'grep -q "No input given" "$WORK/stderr" "$WORK/stdout"'
+
+echo "a VideoToolbox preset still converts where there is no VideoToolbox"
+new_home vtfallback
+T="$WORK/vtfallback"; mkdir -p "$T/in"; echo v > "$T/in/clip.mov"
+if [ "$(uname -s)" != Darwin ]; then
+    for pair in vt_h265:x265:24 vt_h265_10bit:x265_10bit:24 vt_h264:x264:22; do
+        wanted=${pair#*:}
+        echo "{\"PresetList\":[{\"VideoEncoder\":\"${pair%%:*}\"}]}" > "$HOME/.config/incoming/handbrake_preset.json"
+        reset_handbrake_log
+        run -i "$T/in" -o "$T/out-${pair%%:*}"; status=$?
+        check "${pair%%:*}: exit status 0" '[ $status -eq 0 ]'
+        check "${pair%%:*} replaced by ${wanted%:*}" \
+            'grep -q -- "--encoder ${wanted%:*} --encoder-preset fast --quality ${wanted#*:}\$" "$WORK/handbrake.args"'
+    done
+    check "replacement is logged" 'log_has "works only on macOS; using x264"'
+fi
+echo '{"PresetList":[{"VideoEncoder":"nvenc_h265"}]}' > "$HOME/.config/incoming/handbrake_preset.json"
+reset_handbrake_log
+run -i "$T/in" -o "$T/out-own"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "any other encoder is left alone" '! grep -q -- "--encoder" "$WORK/handbrake.args"'
+
+echo "the shipped example configuration works as installed"
+HOME="$WORK/home-shipped"; export HOME
+mkdir -p "$HOME/.config/incoming"
+cp -R "$CONFIG_DIR"/* "$HOME/.config/incoming/"
+T="$WORK/shipped"; mkdir -p "$T/in/sub"
+echo v > "$T/in/clip.mov"; echo p > "$T/in/photo.png"; echo n > "$T/in/sub/note.txt"
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "video, image and other file written" \
+    '[ -f "$T/out/clip.mp4" ] && [ -f "$T/out/photo.jpg" ] && [ -f "$T/out/sub/note.txt" ]'
+
+echo "copies keep permissions and dates"
+new_home metadata
+T="$WORK/metadata"; mkdir -p "$T/in"
+echo '#!/bin/sh' > "$T/in/tool.sh"; chmod 750 "$T/in/tool.sh"
+echo secret > "$T/in/key.txt"; chmod 600 "$T/in/key.txt"
+touch -t 202001020304 "$T/in/tool.sh" "$T/in/key.txt"
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "executable bit kept" 'ls -l "$T/out/tool.sh" | grep -q "^-rwxr-x---"'
+check "private file stays private" 'ls -l "$T/out/key.txt" | grep -q "^-rw-------"'
+check "date kept" '[ ! "$T/out/key.txt" -nt "$T/in/key.txt" ] && [ ! "$T/in/key.txt" -nt "$T/out/key.txt" ]'
+
+echo "other names for the same tools: convert, 7zz, and 7-Zip for RAR"
+# A PATH with nothing but basic tools and the ones named here.
+OTHERBIN="$WORK/otherbin"; mkdir -p "$OTHERBIN"
+for tool in sh cp cat ls wc tr sleep rm mkdir ln unzip; do
+    ln -s "$(command -v $tool)" "$OTHERBIN/$tool"
+done
+cp "$FAKEBIN/convert" "$OTHERBIN/convert"
+cp "$FAKEBIN/7z" "$OTHERBIN/7zz"
+new_home othernames
+T="$WORK/othernames"; mkdir -p "$T/in" "$T/pack"
+echo p > "$T/in/photo.png"; echo c > "$T/pack/three.txt"
+(cd "$T/pack" && zip -q "$T/in/seven.7z" three.txt && zip -q "$T/in/roshal.rar" three.txt)
+(PATH="$OTHERBIN"; export PATH; run -i "$T/in" -o "$T/out"); status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "image converted with convert" '[ -f "$T/out/photo.jpg" ]'
+check "magick not tried when it is missing" '! grep -q "magick: " "$WORK/stderr"'
+check "7z extracted with 7zz" '[ -f "$T/out/seven_7z/three.txt" ]'
+check "RAR extracted with 7-Zip when there is no unrar" '[ -f "$T/out/roshal_rar/three.txt" ]'
+
+if [ "$(uname -s)" = Linux ] && command -v taskset >/dev/null 2>&1; then
+    echo "automatic job counts respect the CPUs the process may use"
+    new_home affinity
+    T="$WORK/affinity"; mkdir -p "$T/in"
+    for i in 1 2 3; do echo p > "$T/in/$i.png"; done
+    # The process may itself be pinned, so take the first CPU it is allowed.
+    cpu=$(sed -n 's/^Cpus_allowed_list:[^0-9]*\([0-9]*\).*/\1/p' /proc/self/status)
+    taskset -c "$cpu" "$BIN" -i "$T/in" -o "$T/out" </dev/null >/dev/null 2>&1; status=$?
+    check "exit status 0" '[ $status -eq 0 ]'
+    check "one CPU: one image job" 'log_has "Image jobs: 1 (auto: 1 performance cores"'
+fi
+
+if [ "$(uname -s)" != Darwin ]; then
+    echo "--settings names the folder where there is no desktop"
+    new_home settings
+    (unset DISPLAY WAYLAND_DISPLAY; run --settings); status=$?
+    check "exit status 0" '[ $status -eq 0 ]'
+    check "folder shown" 'grep -q "Settings: $HOME/.config/incoming" "$WORK/stdout"'
+fi
 
 echo "the log rotates and old reports are pruned"
 new_home logs

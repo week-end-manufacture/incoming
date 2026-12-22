@@ -27,6 +27,12 @@
 #if defined(__APPLE__)
 #include <copyfile.h>
 #include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <sched.h>
+#include <sys/syscall.h>
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE 1 /* <linux/fs.h>; older musl headers lack it */
+#endif
 #endif
 
 #define INCOMING_VERSION "1.1.0"
@@ -34,6 +40,7 @@
 #define INCOMING_HOMEPAGE "https://github.com/week-end-manufacture/incoming"
 #define MAX_PATH_LEN 4096
 #define MAX_VIDEO_JOBS 16
+#define HANDBRAKE_ARGC 14
 #define MAX_ARCHIVE_DEPTH 3
 
 typedef enum { KIND_VIDEO, KIND_IMAGE, KIND_ARCHIVE, KIND_OTHER } Kind;
@@ -80,6 +87,7 @@ typedef struct {
     int remove_gps_exif;
     int use_handbrake;
     int handbrake_hw_decode;
+    const char *encoder_fallback; /* software encoder used instead of VideoToolbox, or NULL */
     char video_parallel_mode[16];
     int video_jobs;
     int video_encode_engines;
@@ -107,6 +115,7 @@ static ino_t excluded_dir_ino;
 static int excluded_dir_set;
 
 static void log_message(const char *level, const char *format, ...);
+static int program_on_path(const char *name);
 
 static void handle_termination_signal(int signal_number)
 {
@@ -358,8 +367,9 @@ static int rename_no_replace(const char *from, const char *to)
 #if defined(__APPLE__)
     if (renamex_np(from, to, RENAME_EXCL) == 0) return 0;
     if (errno != ENOTSUP && errno != EINVAL) return -1;
-#elif defined(__linux__) && defined(RENAME_NOREPLACE)
-    if (renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE) == 0) return 0;
+#elif defined(__linux__) && defined(SYS_renameat2)
+    /* Called directly because older musl versions have no renameat2(). */
+    if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE) == 0) return 0;
     if (errno != EINVAL && errno != ENOSYS && errno != ENOTSUP) return -1;
 #endif
     if (link(from, to) == 0) {
@@ -521,6 +531,27 @@ static int copy_descriptor(int input, int output, const char *source, const char
 }
 
 /*
+ * Give a finished copy its source's permissions and dates, as copyfile()
+ * does on macOS. Filesystems that cannot store them (exFAT, some network
+ * mounts) still get the file itself.
+ */
+static void copy_metadata(int input, int output)
+{
+    struct stat info;
+
+    if (fstat(input, &info) != 0) return;
+    if (fchmod(output, info.st_mode & 0777) != 0) errno = 0;
+#if defined(__linux__)
+    {
+        struct timespec times[2];
+        times[0] = info.st_atim;
+        times[1] = info.st_mtim;
+        if (futimens(output, times) != 0) errno = 0;
+    }
+#endif
+}
+
+/*
  * Copy into a temporary file and rename it into place, so an interrupted or
  * failed copy never leaves a truncated file under the final name.
  */
@@ -555,6 +586,7 @@ static int copy_file(const char *source, char *destination)
         return -1;
     }
     result = copy_descriptor(input, output, source, destination);
+    if (result == 0) copy_metadata(input, output);
     if (close(input) != 0) {
         log_message("ERROR", "Unable to close source file '%s': %s", source, strerror(errno));
         result = -1;
@@ -1739,7 +1771,8 @@ static int convert_image(const Item *item, const Config *config, const char *tem
         return -1;
     }
     snprintf(quality, sizeof(quality), "%d", config->output_quality);
-    argv[argc++] = "magick";
+    /* ImageMagick 6 (Debian 12, Ubuntu 24.04 and older) has convert, but no magick. */
+    argv[argc++] = !program_on_path("magick") && program_on_path("convert") ? "convert" : "magick";
     for (limit = 0; limit < sizeof(image_limits) / sizeof(image_limits[0]); limit++) {
         argv[argc++] = "-limit";
         argv[argc++] = (char *)image_limits[limit][0];
@@ -1764,8 +1797,7 @@ static int convert_image(const Item *item, const Config *config, const char *tem
     argv[argc++] = (char *)temporary_path;
     argv[argc] = NULL;
     status = run_process(argv);
-    if (status == 127 && !terminate_requested) {
-        /* ImageMagick 6 has no magick command. */
+    if (status == 127 && !terminate_requested && strcmp(argv[0], "magick") == 0) {
         discard_output(temporary_path);
         argv[0] = "convert";
         status = run_process(argv);
@@ -1851,7 +1883,22 @@ static int prepare_video(Item *item, const Config *config,
     return 0;
 }
 
-/* argv must hold at least 10 entries. */
+#if !defined(__APPLE__)
+/*
+ * VideoToolbox encoders (vt_*) exist only on macOS; HandBrakeCLI stops with
+ * "Unknown video codec" elsewhere. The software encoder for the same format,
+ * or NULL when the preset's encoder needs no replacement.
+ */
+static const char *software_encoder_for(const char *encoder)
+{
+    if (strncmp(encoder, "vt_", 3) != 0) return NULL;
+    if (strcmp(encoder, "vt_h264") == 0) return "x264";
+    if (strcmp(encoder, "vt_h265_10bit") == 0) return "x265_10bit";
+    return "x265";
+}
+#endif
+
+/* argv must hold at least HANDBRAKE_ARGC entries. */
 static void build_handbrake_argv(const Config *config, const char *source,
                                  const char *temporary_path, char **argv)
 {
@@ -1868,7 +1915,13 @@ static void build_handbrake_argv(const Config *config, const char *source,
         argv[7] = "--enable-hw-decoding"; argv[8] = "videotoolbox"; argv[9] = NULL;
     }
 #else
-    (void)config;
+    if (config->encoder_fallback != NULL) {
+        /* The preset's quality is on VideoToolbox's 0-100 scale, so set x264/x265's own. */
+        argv[7] = "--encoder"; argv[8] = (char *)config->encoder_fallback;
+        argv[9] = "--encoder-preset"; argv[10] = "fast";
+        argv[11] = "--quality"; argv[12] = strcmp(config->encoder_fallback, "x264") == 0 ? "22" : "24";
+        argv[13] = NULL;
+    }
 #endif
 }
 
@@ -1896,7 +1949,7 @@ static int process_video(Item *item, const Config *config)
 {
     char output_path[MAX_PATH_LEN];
     char temporary_path[MAX_PATH_LEN];
-    char *argv[10];
+    char *argv[HANDBRAKE_ARGC];
     int result = prepare_video(item, config, output_path, temporary_path);
 
     if (result != 0) return result > 0 ? 0 : -1;
@@ -1945,10 +1998,67 @@ static int detect_video_encode_engines(char *chip, size_t chip_size)
 #endif
 }
 
-/* Performance cores (Apple silicon) or online CPUs. */
+#if defined(__linux__)
+/*
+ * The first number in a cgroup v2 file of this process, taking the smallest
+ * over its cgroup and every parent, since each level can set a limit. For
+ * cpu.max ("quota period") the result is in whole CPUs, rounded up. Returns
+ * 0 when there is no limit, which is also the case under cgroup v1.
+ */
+static long long cgroup_limit(const char *file)
+{
+    char group[MAX_PATH_LEN] = "";
+    char path[MAX_PATH_LEN + 64];
+    char line[MAX_PATH_LEN];
+    long long smallest = 0;
+    FILE *stream = fopen("/proc/self/cgroup", "re");
+
+    if (stream == NULL) return 0;
+    while (fgets(line, sizeof(line), stream) != NULL) {
+        if (strncmp(line, "0::", 3) != 0) continue;
+        line[strcspn(line, "\n")] = '\0';
+        snprintf(group, sizeof(group), "%s", line + 3);
+        break;
+    }
+    fclose(stream);
+    if (group[0] != '/') return 0;
+    trim_trailing_slash(group);
+    for (;;) {
+        char *slash;
+        long long value;
+        long long period;
+        int fields;
+
+        snprintf(path, sizeof(path), "/sys/fs/cgroup%s/%s", strcmp(group, "/") == 0 ? "" : group, file);
+        stream = fopen(path, "re");
+        if (stream != NULL) {
+            /* An unlimited level reads "max", which matches no number. */
+            fields = fscanf(stream, "%lld %lld", &value, &period);
+            fclose(stream);
+            if (fields == 2 && period > 0) value = (value + period - 1) / period;
+            if (fields >= 1 && value > 0 && (smallest == 0 || value < smallest)) smallest = value;
+        }
+        slash = strrchr(group, '/');
+        if (slash == NULL || group[1] == '\0') break;
+        if (slash == group) slash[1] = '\0';
+        else *slash = '\0';
+    }
+    return smallest;
+}
+#endif
+
+/*
+ * Performance cores (Apple silicon) or online CPUs. On Linux, only the CPUs
+ * this process may use: a container or systemd limit, or taskset, can allow
+ * far fewer than the machine has.
+ */
 static int count_performance_cores(void)
 {
     long online;
+#if defined(__linux__)
+    cpu_set_t allowed;
+    long long quota;
+#endif
 #if defined(__APPLE__)
     int cores = 0;
     size_t length = sizeof(cores);
@@ -1957,6 +2067,13 @@ static int count_performance_cores(void)
     }
 #endif
     online = sysconf(_SC_NPROCESSORS_ONLN);
+#if defined(__linux__)
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0 && CPU_COUNT(&allowed) > 0) {
+        online = CPU_COUNT(&allowed);
+    }
+    quota = cgroup_limit("cpu.max");
+    if (quota > 0 && quota < online) online = (long)quota;
+#endif
     return online > 0 ? (int)online : 1;
 }
 
@@ -1970,8 +2087,12 @@ static long long physical_memory_bytes(void)
 #else
     long pages = sysconf(_SC_PHYS_PAGES);
     long page_size = sysconf(_SC_PAGESIZE);
-    if (pages <= 0 || page_size <= 0) return 0;
-    return (long long)pages * page_size;
+    long long memory = pages <= 0 || page_size <= 0 ? 0 : (long long)pages * page_size;
+#if defined(__linux__)
+    long long limit = cgroup_limit("memory.max");
+    if (limit > 0 && (memory == 0 || limit < memory)) memory = limit;
+#endif
+    return memory;
 #endif
 }
 
@@ -2019,7 +2140,10 @@ static int decide_video_jobs(const Config *config, size_t video_count,
         read_handbrake_encoder(config, encoder, sizeof(encoder));
         engines = detect_video_encode_engines(chip, sizeof(chip));
         if (config->video_encode_engines > 0) engines = config->video_encode_engines;
-        if (strncmp(encoder, "vt_", 3) != 0) {
+        if (config->encoder_fallback != NULL) {
+            snprintf(reason, reason_size, "auto: %s instead of '%s' uses every core, one job",
+                     config->encoder_fallback, encoder);
+        } else if (strncmp(encoder, "vt_", 3) != 0) {
             snprintf(reason, reason_size, "auto: encoder '%s' is not VideoToolbox, one job",
                      encoder[0] == '\0' ? "unknown" : encoder);
         } else if (engines <= 0) {
@@ -2373,7 +2497,7 @@ static size_t run_video_pool(ItemList *list, const Config *config, int jobs,
         while (active < jobs && !terminate_requested && next < list->count) {
             Item *item = &list->items[next++];
             VideoJob *job = NULL;
-            char *argv[10];
+            char *argv[HANDBRAKE_ARGC];
             int prepared;
 
             if (item->kind != KIND_VIDEO) continue;
@@ -2661,6 +2785,20 @@ static int archive_folder_path(const Item *item, char *out, size_t out_size)
 }
 
 /*
+ * The first of names (NULL-terminated) that is installed, or the first name
+ * when none is, so the error names the usual program.
+ */
+static const char *first_program_on_path(const char *const names[])
+{
+    size_t i;
+
+    for (i = 0; names[i] != NULL; i++) {
+        if (program_on_path(names[i])) return names[i];
+    }
+    return names[0];
+}
+
+/*
  * Extract an archive into "<name>_<type>" next to it. The archive is first
  * extracted into a new, empty hidden folder; links and special files are
  * removed there, and only then is the result moved into place (merged into
@@ -2672,6 +2810,10 @@ static int extract_archive(Item *item, char *directory, size_t directory_size)
     char destination_arg[MAX_PATH_LEN + 3];
     struct stat info;
     const char *type;
+    const char *program;
+    /* 7-Zip is 7z, 7zz or 7za depending on the distribution, and also reads RAR. */
+    static const char *const rar_programs[] = {"unrar", "7z", "7zz", NULL};
+    static const char *const seven_zip_programs[] = {"7z", "7zz", "7za", NULL};
     char *argv[10];
 
     if (require_regular_file(item->src_path, "archive source", &info) != 0) return -1;
@@ -2695,10 +2837,12 @@ static int extract_archive(Item *item, char *directory, size_t directory_size)
                     item->src_dir, strerror(errno));
         return -1;
     }
+    program = strcmp(type, "zip") == 0 ? "unzip" :
+              first_program_on_path(strcmp(type, "rar") == 0 ? rar_programs : seven_zip_programs);
     if (strcmp(type, "zip") == 0) {
         argv[0] = "unzip"; argv[1] = "-q"; argv[2] = "-o"; argv[3] = item->src_path;
         argv[4] = "-d"; argv[5] = temporary; argv[6] = NULL;
-    } else if (strcmp(type, "rar") == 0) {
+    } else if (strcmp(program, "unrar") == 0) {
         /* unrar treats the destination as a path only when it ends with '/'. */
         snprintf(destination_arg, sizeof(destination_arg), "%s/", temporary);
         argv[0] = "unrar"; argv[1] = "x"; argv[2] = "-o+"; argv[3] = "-y"; argv[4] = "-idq";
@@ -2706,7 +2850,7 @@ static int extract_archive(Item *item, char *directory, size_t directory_size)
     } else {
         /* 7z needs -o<dir>; a bare directory argument is read as a file filter. */
         snprintf(destination_arg, sizeof(destination_arg), "-o%s", temporary);
-        argv[0] = "7z"; argv[1] = "x"; argv[2] = "-y"; argv[3] = "-aoa"; argv[4] = "-bd";
+        argv[0] = (char *)program; argv[1] = "x"; argv[2] = "-y"; argv[3] = "-aoa"; argv[4] = "-bd";
         argv[5] = destination_arg; argv[6] = item->src_path; argv[7] = NULL;
     }
     if (run_process(argv) != 0) {
@@ -3788,10 +3932,21 @@ int main(int argc, char **argv)
     print_banner();
     if (open_settings) {
         char settings_dir[MAX_PATH_LEN];
+        int can_open = home != NULL;
+#if defined(__APPLE__)
         char *open_args[] = {"open", NULL, NULL};
+#else
+        char *open_args[] = {"xdg-open", NULL, NULL};
+        const char *display = getenv("DISPLAY");
+        const char *wayland = getenv("WAYLAND_DISPLAY");
+        /* Without a desktop (SSH, servers) xdg-open would start a text browser or fail. */
+        if ((display == NULL || display[0] == '\0') && (wayland == NULL || wayland[0] == '\0')) can_open = 0;
+#endif
         snprintf(settings_dir, sizeof(settings_dir), "%s/.config/incoming", home == NULL ? "." : home);
         open_args[1] = settings_dir;
-        if (home == NULL || run_process(open_args) != 0) log_message("ERROR", "Unable to open settings directory");
+        printf("Settings: %s\n", settings_dir);
+        fflush(stdout);
+        if (can_open && run_process(open_args) != 0) log_message("ERROR", "Unable to open settings directory");
         return 0;
     }
     trim_trailing_slash(config.src_dir);
@@ -3926,6 +4081,14 @@ int main(int argc, char **argv)
         }
         snprintf(config.handbrake_preset, sizeof(config.handbrake_preset), "%s", preset_path);
     }
+#if !defined(__APPLE__)
+    if (config.video_enabled && !dummy && config.handbrake_preset[0] != '\0' &&
+        access(config.handbrake_preset, R_OK) == 0) {
+        char encoder[64];
+        read_handbrake_encoder(&config, encoder, sizeof(encoder));
+        config.encoder_fallback = software_encoder_for(encoder);
+    }
+#endif
     print_process_start(&config, log_path);
     if (S_ISREG(source_info.st_mode)) {
         const char *slash = strrchr(config.src_dir, '/');
@@ -4025,6 +4188,14 @@ int main(int argc, char **argv)
         if (dummy || !config.video_enabled || !config.use_handbrake) video_jobs = 1;
         printf("Video Process (total: %zu, jobs: %d)\n", video_count, video_jobs);
         log_message("INFO", "Video jobs: %d (%s)", video_jobs, jobs_reason);
+        if (video_count > 0 && config.encoder_fallback != NULL) {
+            log_message("WARNING", "The HandBrake preset's encoder works only on macOS; using %s "
+                        "(set VideoEncoder in %s to choose another)",
+                        config.encoder_fallback, config.handbrake_preset);
+        }
+        if (video_count > 0 && config.video_enabled && !dummy && !program_on_path("HandBrakeCLI")) {
+            log_message("ERROR", "HandBrakeCLI is not installed, so videos cannot be converted");
+        }
         for (i = 0; (size_t)i < list.count && !terminate_requested; i++) {
             Item *item = &list.items[i];
             struct timespec item_started_at;

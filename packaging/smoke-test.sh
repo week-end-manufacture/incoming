@@ -18,11 +18,15 @@ case "$ID" in
 debian | ubuntu)
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq "$(one "$DIST"/incoming_*_$deb.deb)" >/dev/null
+    # The converters are named because apt 3 (Ubuntu 26.04) silently skips a
+    # recommended package that needs an installed one to be upgraded first.
+    apt-get install -y -qq "$(one "$DIST"/incoming_*_$deb.deb)" \
+        imagemagick handbrake-cli ffmpeg unzip 7zip >/dev/null
     ;;
 fedora)
     dnf -y -q install "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$VERSION_ID.noarch.rpm"
-    dnf -y -q install "$(one "$DIST"/incoming-*.$other.rpm)"
+    # RPM Fusion's HandBrake needs its full ffmpeg instead of Fedora's ffmpeg-free.
+    dnf -y -q install --allowerasing "$(one "$DIST"/incoming-*.$other.rpm)" HandBrake-cli
     ;;
 rocky | almalinux)
     dnf -y -q install epel-release
@@ -37,6 +41,7 @@ arch)
     ;;
 alpine)
     apk add -q --allow-untrusted "$(one "$DIST"/incoming_*_$other.apk)"
+    apk search -e handbrake
     ;;
 *) echo "unknown distribution: $ID" >&2; exit 1 ;;
 esac
@@ -62,7 +67,7 @@ expect "사진 1.jpg"
 expect scan.jpg
 expect zipped_zip/inner.jpg
 expect seven_7z/inner.jpg
-cmp "$work/in/docs/note.txt" "$work/out/docs/note.txt"
+[ "$(cat "$work/out/docs/note.txt")" = "plain file" ]
 [ "$(stat -c '%a %Y' "$work/out/docs/note.txt")" = "$(stat -c '%a %Y' "$work/in/docs/note.txt")" ]
 if [ $video = yes ]; then
     for name in clip old; do

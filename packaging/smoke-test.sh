@@ -1,0 +1,78 @@
+#!/bin/sh
+# Install the package on this distribution the way a user would, and convert
+# real files with the distribution's own ImageMagick, HandBrake and 7-Zip.
+# Run as root in a throwaway container: it adds package repositories.
+#
+# Usage: sh packaging/smoke-test.sh DIST_DIR SAMPLES_DIR
+# Prints one Markdown table row starting with "RESULT ".
+
+set -eu
+DIST=$1
+SAMPLES=$2
+. /etc/os-release
+case "$(uname -m)" in x86_64) deb=amd64; other=x86_64 ;; *) deb=arm64; other=aarch64 ;; esac
+
+one() { [ -f "$1" ] || { echo "no package: $1" >&2; exit 1; }; echo "$1"; }
+
+case "$ID" in
+debian | ubuntu)
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq "$(one "$DIST"/incoming_*_$deb.deb)" >/dev/null
+    ;;
+fedora)
+    dnf -y -q install "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$VERSION_ID.noarch.rpm"
+    dnf -y -q install "$(one "$DIST"/incoming-*.$other.rpm)"
+    ;;
+rocky | almalinux)
+    dnf -y -q install epel-release
+    dnf -y -q install "$(one "$DIST"/incoming-*.$other.rpm)"
+    ;;
+opensuse*)
+    zypper -n -q install --allow-unsigned-rpm --recommends "$(one "$DIST"/incoming-*.$other.rpm)"
+    ;;
+arch)
+    pacman -Syu --noconfirm --noprogressbar >/dev/null
+    pacman -U --noconfirm --noprogressbar "$(one "$DIST"/incoming-*-$other.pkg.tar.zst)" >/dev/null
+    ;;
+alpine)
+    apk add -q --allow-untrusted "$(one "$DIST"/incoming_*_$other.apk)"
+    ;;
+*) echo "unknown distribution: $ID" >&2; exit 1 ;;
+esac
+
+HOME=$(mktemp -d)
+export HOME
+mkdir -p "$HOME/.config/incoming"
+cp -R /usr/share/incoming/config/* "$HOME/.config/incoming/"
+incoming --version
+
+work=$(mktemp -d)
+cp -Rp "$SAMPLES/files" "$work/in"
+video=no
+if command -v HandBrakeCLI >/dev/null 2>&1; then
+    video=yes
+    cp -Rp "$SAMPLES/video" "$work/in/video"
+fi
+incoming -i "$work/in" -o "$work/out" || { cat "$HOME/.config/log/incoming.log"; exit 1; }
+
+expect() { [ -s "$work/out/$1" ] || { echo "missing output: $1" >&2; find "$work/out" >&2; exit 1; }; }
+expect photo.jpg
+expect "사진 1.jpg"
+expect scan.jpg
+expect zipped_zip/inner.jpg
+expect seven_7z/inner.jpg
+cmp "$work/in/docs/note.txt" "$work/out/docs/note.txt"
+[ "$(stat -c '%a %Y' "$work/out/docs/note.txt")" = "$(stat -c '%a %Y' "$work/in/docs/note.txt")" ]
+if [ $video = yes ]; then
+    for name in clip old; do
+        expect "video/$name.mp4"
+        seconds=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$work/out/video/$name.mp4")
+        case "$seconds" in 1.9* | 2.*) ;; *) echo "$name.mp4 lasts $seconds s, not 2" >&2; exit 1 ;; esac
+    done
+fi
+# Nothing may be deleted from the source unless its output checks out.
+incoming --unlink -i "$work/in" -o "$work/out-unlink"
+[ ! -e "$work/in/photo.png" ] && [ -s "$work/out-unlink/photo.jpg" ]
+
+echo "RESULT | $PRETTY_NAME | $(uname -m) | yes | $video |"

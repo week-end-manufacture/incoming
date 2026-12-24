@@ -610,7 +610,8 @@ pinned to commit SHAs, and Dependabot proposes updates to `develop` monthly.
 for x86_64 and arm64, installs the result on each distribution under
 [Supported Platforms](#supported-platforms), converts sample files there, and
 attaches the packages to a GitHub release when it is published. The release
-tag must equal `INCOMING_VERSION` in `src/main.c`.
+tag must equal `INCOMING_VERSION` in
+`src/libincoming/version.h`.
 
 To run the sanitizer builds locally (GCC on Linux):
 

@@ -9,8 +9,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-PKG_VERSION=$(sed -n 's/^#define INCOMING_VERSION "\(.*\)"$/\1/p' src/main.c)
-[ -n "$PKG_VERSION" ] || { echo "INCOMING_VERSION not found in src/main.c" >&2; exit 1; }
+PKG_VERSION=$(sed -n 's/^#define INCOMING_VERSION "\(.*\)"$/\1/p' src/libincoming/version.h)
+[ -n "$PKG_VERSION" ] || { echo "INCOMING_VERSION not found in src/libincoming/version.h" >&2; exit 1; }
 case "$(uname -m)" in
 x86_64) PKG_ARCH=amd64 ;;
 aarch64 | arm64) PKG_ARCH=arm64 ;;
@@ -24,7 +24,7 @@ mkdir -p "$build/$folder" dist
 
 PKG_BINARY="$build/incoming"
 "${CC:-musl-gcc}" -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -static -s \
-    -o "$PKG_BINARY" src/main.c
+    -o "$PKG_BINARY" src/main.c src/libincoming/*.c
 
 export PKG_VERSION PKG_ARCH PKG_BINARY
 for format in deb rpm apk archlinux; do

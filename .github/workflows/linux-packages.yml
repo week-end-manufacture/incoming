@@ -125,9 +125,9 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
         run: |
           cd dist
-          # The version comes from src/main.c; a tag that differs means a forgotten bump.
+          # The version comes from src/libincoming/version.h; a tag that differs means a forgotten bump.
           [ -f "incoming-$TAG-linux-amd64.tar.gz" ] || {
-            echo "::error::Release $TAG does not match the version in src/main.c"; ls; exit 1; }
+            echo "::error::Release $TAG does not match the version in src/libincoming/version.h"; ls; exit 1; }
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
           gh release upload "$TAG" -- *

@@ -10,6 +10,8 @@
 typedef struct {
     const Config *config;
     int use_ffmpeg;
+    int unusable;             /* ffmpeg was chosen but cannot convert; the log says why */
+    char settings_source[MAX_PATH_LEN];
     EncodeSettings settings;  /* only with use_ffmpeg */
     FfmpegBuild ffmpeg;       /* only with use_ffmpeg */
 } VideoEngine;

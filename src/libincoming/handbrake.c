@@ -1,29 +1,9 @@
 #include "common.h"
 #include "handbrake.h"
 #include "config.h"
+#include "encode.h"
 #include "hbpreset.h"
 #include "json.h"
-
-#if !defined(__APPLE__)
-/*
- * VideoToolbox encoders (vt_*) exist only on macOS; HandBrakeCLI stops with
- * "Unknown video codec" elsewhere. The software encoder for the same format,
- * or NULL when the preset's encoder needs no replacement.
- */
-const char *software_encoder_for(const char *encoder)
-{
-    if (strncmp(encoder, "vt_", 3) != 0) return NULL;
-    if (strcmp(encoder, "vt_h264") == 0) return "x264";
-    if (strcmp(encoder, "vt_h265_10bit") == 0) return "x265_10bit";
-    return "x265";
-}
-#endif
-
-/* The constant quality that replaces a VideoToolbox one, which has another scale. */
-double software_quality(const char *encoder)
-{
-    return strncmp(encoder, "x264", 4) == 0 ? 22 : 24;
-}
 
 void build_handbrake_command(ArgList *command, const Config *config,
                              const char *source, const char *output)
@@ -49,7 +29,7 @@ void build_handbrake_command(ArgList *command, const Config *config,
      * unless this flag is given, so without it only the encoder runs on the
      * media engine. Sources VideoToolbox cannot decode fall back to software.
      */
-    if (config->handbrake_hw_decode) {
+    if (config->hw_decode) {
         arg_list_add(command, "--enable-hw-decoding");
         arg_list_add(command, "videotoolbox");
     }
@@ -89,6 +69,12 @@ void read_handbrake_choice(Config *config)
     }
     json_free(root);
 #if !defined(__APPLE__)
-    config->encoder_fallback = software_encoder_for(config->handbrake_encoder);
+    /*
+     * VideoToolbox encoders (vt_*) exist only on macOS; HandBrakeCLI stops
+     * with "Unknown video codec" elsewhere.
+     */
+    if (strncmp(config->handbrake_encoder, "vt_", 3) == 0) {
+        config->encoder_fallback = software_encoder_for(config->handbrake_encoder);
+    }
 #endif
 }

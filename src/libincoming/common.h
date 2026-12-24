@@ -71,11 +71,15 @@ typedef struct {
     size_t capacity;
 } ItemList;
 
+/* ENGINE_UNSET: ffmpeg, or HandBrake where ffmpeg cannot do what the preset asks for. */
+typedef enum { ENGINE_UNSET, ENGINE_FFMPEG, ENGINE_HANDBRAKE } EngineChoice;
+
 typedef struct {
     char src_dir[MAX_PATH_LEN];
     char dst_dir[MAX_PATH_LEN];
     char default_preset[MAX_PATH_LEN];
     char handbrake_preset[MAX_PATH_LEN];
+    char encode_settings[MAX_PATH_LEN]; /* preset with "ffmpeg" settings; empty: none */
     char log_filename[MAX_PATH_LEN];
     char custom_log_file_path[MAX_PATH_LEN];
     char image_ext[MAX_PATH_LEN];
@@ -88,8 +92,8 @@ typedef struct {
     int output_quality;
     int remove_all_exif;
     int remove_gps_exif;
-    int use_ffmpeg;      /* video_process.ffmpeg.use_ffmpeg_toggle or --video_engine */
-    int handbrake_hw_decode;
+    EngineChoice video_engine; /* video_process.video_engine or --video_engine */
+    int hw_decode;       /* decode on the media engine (macOS) */
     char handbrake_encoder[64];      /* the preset's VideoEncoder, e.g. "vt_h265" */
     char handbrake_preset_name[256]; /* set when HandBrakeCLI must be told which preset to use */
     const char *encoder_fallback; /* software encoder used instead of VideoToolbox, or NULL */

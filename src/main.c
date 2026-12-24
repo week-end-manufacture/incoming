@@ -32,7 +32,7 @@ static void print_usage(void)
     puts("  -u, --unlink              Delete processed source files");
     puts("  -n, --dry-run             Show what would happen; change nothing");
     puts("  -j, --video_jobs N|auto   Videos converted at once (default: preset)");
-    puts("  -e, --video_engine NAME   handbrake or ffmpeg (default: preset, else handbrake)");
+    puts("  -e, --video_engine NAME   ffmpeg or handbrake (default: preset, else ffmpeg)");
     puts("  -J, --image_jobs N|auto   Images converted at once (default: preset, else auto)");
     puts("  -v, --version             Show version");
     puts("  -h, --help                Show this help");
@@ -170,7 +170,7 @@ static size_t convert_videos(ItemList *list, const VideoEngine *engine, int dumm
         }
         return 0;
     }
-    if (config->encoder_fallback != NULL) {
+    if (!engine->use_ffmpeg && config->encoder_fallback != NULL) {
         log_message("WARNING", "The HandBrake preset's encoder works only on macOS; using %s "
                     "(set VideoEncoder in %s to choose another)",
                     config->encoder_fallback, config->handbrake_preset);
@@ -430,12 +430,11 @@ int main(int argc, char **argv)
         }
     }
     if (video_engine_option != NULL) {
-        if (strcmp(video_engine_option, "handbrake") != 0 && strcmp(video_engine_option, "ffmpeg") != 0) {
-            log_message("ERROR", "--video_engine must be handbrake or ffmpeg");
+        if (parse_video_engine(video_engine_option, &config.video_engine) != 0) {
+            log_message("ERROR", "--video_engine must be ffmpeg or handbrake");
             fclose(log_file);
             return 2;
         }
-        config.use_ffmpeg = strcmp(video_engine_option, "ffmpeg") == 0;
     }
     if (config.handbrake_preset[0] != '/' && config.handbrake_preset[0] != '\0') {
         char preset_path[MAX_PATH_LEN];
@@ -447,8 +446,8 @@ int main(int argc, char **argv)
         }
         snprintf(config.handbrake_preset, sizeof(config.handbrake_preset), "%s", preset_path);
     }
-    if (config.video_enabled && !dummy) read_handbrake_choice(&config);
     select_video_engine(&engine, &config);
+    if (config.video_enabled && !dummy && !engine.use_ffmpeg) read_handbrake_choice(&config);
     print_process_start(&engine, log_path);
     if (S_ISREG(source_info.st_mode)) {
         const char *slash = strrchr(config.src_dir, '/');

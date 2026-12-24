@@ -115,10 +115,16 @@ new_home() {
 EOF
     cat > "$HOME/.config/incoming/preset/preset.json" <<'EOF'
 {"process_hidden_files_toggle":true,
-"video_process":{"video_process_toggle":true,"HandBrake_presets_path":".config/incoming/handbrake_preset.json","output_video_ext":".mp4"},
+"video_process":{"video_process_toggle":true,"video_engine":"handbrake","HandBrake_presets_path":".config/incoming/handbrake_preset.json","output_video_ext":".mp4"},
 "image_process":{"image_process_toggle":true,"output_ext":".jpg","output_quality":85}}
 EOF
     echo '{}' > "$HOME/.config/incoming/handbrake_preset.json"
+}
+
+# video_settings KEYS : replace the preset's "video_engine" line by other KEYS
+video_settings() {
+    sed "s|\"video_engine\":\"handbrake\",|$1|" "$HOME/.config/incoming/preset/preset.json" > "$WORK/preset.new"
+    cp "$WORK/preset.new" "$HOME/.config/incoming/preset/preset.json"
 }
 
 run() { "$BIN" "$@" </dev/null >"$WORK/stdout" 2>"$WORK/stderr"; }
@@ -738,6 +744,7 @@ case " $* " in
         [ "$name" = "${FFMPEG_NO:-}" ] || echo " V....D $name  description"
     done
     exit 0 ;;
+*" -h encoder="*) echo "-prio_speed  prioritize encoding speed"; exit 0 ;;
 *" -h long "*) echo "-vsync  set video sync"; [ -n "${FFMPEG_OLD:-}" ] || echo "-fps_mode  set framerate mode"; exit 0 ;;
 *cropdetect*)
     printf 'lavfi.cropdetect.x=0\nlavfi.cropdetect.y=%d\nlavfi.cropdetect.w=1920\nlavfi.cropdetect.h=%d\n' \
@@ -814,15 +821,38 @@ check "only local files are opened" 'has_args "-protocol_whitelist file "'
 (FFMPEG_OLD=1; export FFMPEG_OLD; run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/out-old"); status=$?
 check "older ffmpeg: uses the older option" '[ $status -eq 0 ] && has_args "-vsync vfr " && ! has_args "fps_mode"'
 run_ffmpeg -i "$T/in" -o "$T/out-hb"; status=$?
-check "HandBrake stays the default" '[ $status -eq 0 ] && [ -s "$WORK/handbrake.args" ] && [ ! -s "$FFMPEG_ARGS" ]'
+check "video_engine handbrake selects HandBrake" '[ $status -eq 0 ] && [ -s "$WORK/handbrake.args" ] && [ ! -s "$FFMPEG_ARGS" ]'
 run_ffmpeg -e vlc -i "$T/in" -o "$T/out-bad"; status=$?
 check "unknown engine: exit status 2" '[ $status -eq 2 ] && [ ! -e "$T/out-bad/-cl:ip.mp4" ]'
-sed 's/"video_process_toggle":true,/&"ffmpeg":{"use_ffmpeg_toggle":true},/' "$HOME/.config/incoming/preset/preset.json" > "$T/p.json"
-cp "$T/p.json" "$HOME/.config/incoming/preset/preset.json"
-run_ffmpeg -i "$T/in" -o "$T/out-toggle"; status=$?
-check "use_ffmpeg_toggle selects it" '[ $status -eq 0 ] && [ -s "$FFMPEG_ARGS" ] && [ ! -s "$WORK/handbrake.args" ]'
+video_settings '"video_engine":"ffmpeg",'
+run_ffmpeg -i "$T/in" -o "$T/out-set"; status=$?
+check "video_engine ffmpeg selects ffmpeg" '[ $status -eq 0 ] && [ -s "$FFMPEG_ARGS" ] && [ ! -s "$WORK/handbrake.args" ]'
 run_ffmpeg -e handbrake -i "$T/in" -o "$T/out-option"; status=$?
 check "the option overrides the setting" '[ $status -eq 0 ] && [ ! -s "$FFMPEG_ARGS" ] && [ -s "$WORK/handbrake.args" ]'
+
+echo "ffmpeg engine: its own settings need nothing from HandBrake"
+new_home ffown; rm "$HOME/.config/incoming/handbrake_preset.json"
+T="$WORK/ffown"; mkdir -p "$T/in"; echo v > "$T/in/c.mov"
+video_settings '"ffmpeg":{"codec":"h264","bit_depth":10,"software_quality":19,"software_speed":"slow","max_width":1280,"max_height":720,"max_frame_rate":24,"audio_bitrate":128},'
+run_ffmpeg -i "$T/in" -o "$T/o1"; status=$?
+check "ffmpeg is the default engine" '[ $status -eq 0 ] && [ -f "$T/o1/c.mp4" ] && [ ! -s "$WORK/handbrake.args" ]'
+check "codec, quality and speed" 'has_args "-c:v libx264 -pix_fmt yuv420p10le -preset slow -crf 19 "'
+check "limits" 'has_args "fps=24.000000,scale=1280:720:"'
+check "audio bit rate" 'has_args "-b:a:1 128k"'
+check "settings file shown" 'grep -q "with ffmpeg, settings: \[$HOME/.config/incoming/preset/preset.json\]" "$WORK/stdout"'
+echo 'not json' > "$HOME/.config/incoming/handbrake_preset.json"
+run_ffmpeg -i "$T/in" -o "$T/o2"; status=$?
+check "a broken HandBrake preset does not matter" '[ $status -eq 0 ] && [ -f "$T/o2/c.mp4" ] && ! log_has "not valid JSON"'
+hb_preset
+sed 's/"ffmpeg":{[^}]*},//' "$HOME/.config/incoming/preset/preset.json" > "$HOME/.config/incoming/preset/travel.json"
+run_ffmpeg -p travel -i "$T/in" -o "$T/o3"
+check "-p with a HandBrake preset replaces the settings" 'has_args "-crf 21.5 "'
+rm "$HOME/.config/incoming/handbrake_preset.json"
+run_ffmpeg -p travel -i "$T/in" -o "$T/o4"; status=$?
+check "no settings at all: H.265 built in" '[ $status -eq 0 ] && [ -f "$T/o4/c.mp4" ] && has_args "-c:v [a-z]*\(265\|hevc\)"'
+sed 's/"h264"/"vp9"/' "$HOME/.config/incoming/preset/preset.json" > "$HOME/.config/incoming/preset/vp9.json"
+run_ffmpeg -p vp9 -i "$T/in" -o "$T/o5"; status=$?
+check "unknown codec: fails and says why" '[ $status -eq 1 ] && log_has "codec must be h264, h265 or av1" && [ ! -s "$FFMPEG_ARGS" ]'
 
 echo "ffmpeg engine: picture and encoder settings"
 new_home ffpicture
@@ -868,28 +898,43 @@ else
     check "VideoToolbox replaced by x265" 'has_args "-c:v libx265 .*-preset fast .*-crf 24 "'
 fi
 
-echo "ffmpeg engine: falls back to the engine that can do the job"
-new_home fffallback; FFPROBE_JSON="$WORK/plain.json"
-T="$WORK/fffallback"; mkdir -p "$T/in"; echo v > "$T/in/c.mov"
+echo "an engine that was chosen is never replaced by the other"
+new_home ffstrict; hb_preset; FFPROBE_JSON="$WORK/plain.json"
+T="$WORK/ffstrict"; mkdir -p "$T/in"; echo v > "$T/in/c.mov"
 used_handbrake() { [ -f "$1/c.mp4" ] && [ -s "$WORK/handbrake.args" ] && [ ! -s "$FFMPEG_ARGS" ]; }
-hb_preset; (FFMPEG_NO=libx264; export FFMPEG_NO; run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o1")
-check "encoder missing in ffmpeg" 'used_handbrake "$T/o1" && log_has "built without libx264"'
+used_ffmpeg() { [ -f "$1/c.mp4" ] && [ ! -s "$WORK/handbrake.args" ] && [ -s "$FFMPEG_ARGS" ]; }
+(FFMPEG_NO=libx264; export FFMPEG_NO; run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o1"); status=$?
+check "encoder missing: fails and says why" '[ $status -eq 1 ] && log_has "has no encoder for" && [ ! -s "$WORK/handbrake.args" ]'
 hb_preset '"PictureDenoiseFilter":"nlmeans","PictureDenoisePreset":"light",'; run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o2"
-check "filter only HandBrake has" 'used_handbrake "$T/o2" && log_has "Using HandBrake instead of ffmpeg"'
+check "filter only HandBrake has: left out and named" 'used_ffmpeg "$T/o2" && log_has "cannot apply PictureDenoiseFilter"'
 hb_preset '"VideoEncoder":"nvenc_h265",'; run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o3"
-check "encoder with no equivalent" 'used_handbrake "$T/o3"'
+check "encoder with no equivalent: x265" 'used_ffmpeg "$T/o3" && has_args "-c:v libx265 .*-crf 24 " && log_has "no encoder .nvenc_h265., only libx265"'
 hb_preset
-mkdir -p "$T/bin"; cp "$FFBIN/ffmpeg" "$FFBIN/ffprobe" "$T/bin/"
-for tool in sh cp cat; do ln -s "$(command -v $tool)" "$T/bin/$tool"; done
-: > "$FFMPEG_ARGS"
-(PATH="$T/bin"; export PATH FFPROBE_JSON; run -i "$T/in" -o "$T/o4"); status=$?
-check "ffmpeg used when HandBrake is not installed" '[ $status -eq 0 ] && [ -f "$T/o4/c.mp4" ] && [ -s "$FFMPEG_ARGS" ] && log_has "HandBrakeCLI is not installed; using ffmpeg"'
-rm "$T/bin/ffprobe"
+mkdir -p "$T/bin"; cp "$FAKEBIN/HandBrakeCLI" "$T/bin/"
+(PATH="$T/bin"; export PATH; run -e ffmpeg -i "$T/in" -o "$T/o4"); status=$?
+check "ffmpeg not installed" '[ $status -eq 1 ] && [ ! -e "$T/o4/c.mp4" ] && log_has "not both installed"'
+rm "$T/bin/HandBrakeCLI"; cp "$FFBIN/ffmpeg" "$FFBIN/ffprobe" "$T/bin/"
+(PATH="$T/bin"; export PATH; run -e handbrake -i "$T/in" -o "$T/o5"); status=$?
+check "HandBrake not installed" '[ $status -eq 1 ] && [ ! -e "$T/o5/c.mp4" ] && log_has "HandBrakeCLI is not installed"'
+
+echo "no engine chosen: HandBrake helps out where ffmpeg cannot follow its preset"
+new_home fffallback; hb_preset; video_settings ''
+T="$WORK/fffallback"; mkdir -p "$T/in" "$T/bin"; echo v > "$T/in/c.mov"
+run_ffmpeg -i "$T/in" -o "$T/o1"
+check "ffmpeg first" 'used_ffmpeg "$T/o1"'
+hb_preset '"PictureDenoiseFilter":"nlmeans","PictureDenoisePreset":"light",'; run_ffmpeg -i "$T/in" -o "$T/o2"
+check "filter only HandBrake has" 'used_handbrake "$T/o2" && log_has "Using HandBrake instead of ffmpeg"'
+hb_preset
 printf '#!/bin/sh\necho "$*" >> "%s"\ncp "$2" "$4"\n' "$WORK/handbrake.args" > "$T/bin/HandBrakeCLI"
 chmod +x "$T/bin/HandBrakeCLI"
+for tool in sh cp cat; do ln -s "$(command -v $tool)" "$T/bin/$tool"; done
 reset_handbrake_log; : > "$FFMPEG_ARGS"
-(PATH="$T/bin"; export PATH; run -e ffmpeg -i "$T/in" -o "$T/o5")
-check "ffprobe missing" 'used_handbrake "$T/o5" && log_has "not both installed"'
+(PATH="$T/bin"; export PATH; run -i "$T/in" -o "$T/o3")
+check "ffmpeg not installed" 'used_handbrake "$T/o3" && log_has "not both installed"'
+rm "$T/bin/HandBrakeCLI"; cp "$FFBIN/ffmpeg" "$FFBIN/ffprobe" "$T/bin/"
+reset_handbrake_log; : > "$FFMPEG_ARGS"
+(PATH="$T/bin"; export PATH FFPROBE_JSON; run -i "$T/in" -o "$T/o4"); status=$?
+check "HandBrake not installed: not needed" '[ $status -eq 0 ] && used_ffmpeg "$T/o4"'
 
 echo "ffmpeg engine: failures keep the source"
 new_home fffail; hb_preset
@@ -918,10 +963,12 @@ mkdir -p "$HOME/.config/incoming"
 cp -R "$CONFIG_DIR"/* "$HOME/.config/incoming/"
 T="$WORK/shipped"; mkdir -p "$T/in/sub"
 echo v > "$T/in/clip.mov"; echo p > "$T/in/photo.png"; echo n > "$T/in/sub/note.txt"
-run -i "$T/in" -o "$T/out"; status=$?
+rm "$HOME/.config/incoming/handbrake_preset.json"
+run_ffmpeg -i "$T/in" -o "$T/out"; status=$?
 check "exit status 0" '[ $status -eq 0 ]'
 check "video, image and other file written" \
     '[ -f "$T/out/clip.mp4" ] && [ -f "$T/out/photo.jpg" ] && [ -f "$T/out/sub/note.txt" ]'
+check "without HandBrake or its preset" '[ -s "$FFMPEG_ARGS" ] && [ ! -s "$WORK/handbrake.args" ]'
 
 echo "copies keep permissions and dates"
 new_home metadata

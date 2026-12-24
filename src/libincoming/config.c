@@ -1,5 +1,6 @@
 #include "common.h"
 #include "config.h"
+#include "encode.h"
 #include "json.h"
 #include "log.h"
 
@@ -84,7 +85,7 @@ static void read_parallel_int(const JsonValue *preset, const char *key, int mini
     }
 }
 
-/* video_process.parallel_encoding: how many HandBrake jobs run at once. */
+/* video_process.parallel_encoding: how many videos are converted at once. */
 static void apply_parallel_settings(Config *config, const JsonValue *preset)
 {
     char mode[16];
@@ -100,6 +101,14 @@ static void apply_parallel_settings(Config *config, const JsonValue *preset)
     read_parallel_int(preset, "encode_engines", 0, MAX_VIDEO_JOBS, &config->video_encode_engines);
     read_parallel_int(preset, "jobs_per_engine", 1, MAX_VIDEO_JOBS, &config->video_jobs_per_engine);
     read_parallel_int(preset, "max_jobs", 1, MAX_VIDEO_JOBS, &config->video_max_jobs);
+}
+
+int parse_video_engine(const char *name, EngineChoice *engine)
+{
+    if (strcmp(name, "ffmpeg") == 0) *engine = ENGINE_FFMPEG;
+    else if (strcmp(name, "handbrake") == 0) *engine = ENGINE_HANDBRAKE;
+    else return -1;
+    return 0;
 }
 
 int apply_preset_file(Config *config, const char *path)
@@ -142,9 +151,24 @@ int apply_preset_file(Config *config, const char *path)
         }
     }
     setting_string(preset, "output_video_ext", config->output_video_ext, sizeof(config->output_video_ext));
-    setting_string(preset, "HandBrake_presets_path", config->handbrake_preset, sizeof(config->handbrake_preset));
-    config->handbrake_hw_decode = setting_bool(preset, "HandBrake_hw_decoding", config->handbrake_hw_decode);
-    config->use_ffmpeg = setting_bool(preset, "use_ffmpeg_toggle", config->use_ffmpeg);
+    if (setting_string(preset, "HandBrake_presets_path", config->handbrake_preset,
+                       sizeof(config->handbrake_preset)) == 0) {
+        /* A preset chosen with -p replaces the default one's video settings, in either form. */
+        config->encode_settings[0] = '\0';
+    }
+    if (has_encode_settings(preset)) {
+        snprintf(config->encode_settings, sizeof(config->encode_settings), "%s", path);
+    }
+    /* HandBrake_hw_decoding is its name from before the ffmpeg engine. */
+    config->hw_decode = setting_bool(preset, "HandBrake_hw_decoding", config->hw_decode);
+    config->hw_decode = setting_bool(preset, "hardware_decoding", config->hw_decode);
+    {
+        char engine[32];
+        if (setting_string(preset, "video_engine", engine, sizeof(engine)) == 0 &&
+            parse_video_engine(engine, &config->video_engine) != 0) {
+            log_message("WARNING", "video_engine must be ffmpeg or handbrake, not '%s'", engine);
+        }
+    }
     apply_parallel_settings(config, preset);
     json_free(preset);
     return 0;
@@ -178,7 +202,7 @@ int load_config(Config *config)
     config->image_enabled = 1;
     config->video_enabled = 1;
     config->archive_enabled = 1;
-    config->handbrake_hw_decode = 1;
+    config->hw_decode = 1;
     snprintf(config->video_parallel_mode, sizeof(config->video_parallel_mode), "auto");
     config->video_jobs = 2;
     config->video_encode_engines = 0;

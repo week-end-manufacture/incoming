@@ -1,5 +1,6 @@
 #include "common.h"
 #include "video.h"
+#include "encode.h"
 #include "ffmpeg.h"
 #include "files.h"
 #include "handbrake.h"
@@ -13,97 +14,115 @@
 
 /* ---- choosing the engine -------------------------------------------------- */
 
-/* Whether the settings can be carried out by the installed ffmpeg at all. */
-static int ffmpeg_can_encode(const VideoEngine *engine, char *reason, size_t reason_size)
-{
-    const char *encoder = ffmpeg_video_encoder(engine->settings.encoder);
-
-    if (encoder == NULL) {
-        snprintf(reason, reason_size, "it has no equivalent of the preset's encoder '%s'",
-                 engine->settings.encoder);
-        return 0;
-    }
-    if (!ffmpeg_has_encoder(&engine->ffmpeg, encoder)) {
-        snprintf(reason, reason_size, "this ffmpeg was built without %s", encoder);
-        return 0;
-    }
-    return 1;
-}
-
 /*
- * Load what ffmpeg needs to follow the HandBrake preset. Returns 0 when it
- * can, 1 when it can but not every setting (named in reason), and -1 when
- * it cannot (reason says why).
+ * Where the settings come from: the preset's own "ffmpeg" settings, else the
+ * HandBrake preset file it names, else the built-in ones. Only the file is
+ * read; HandBrake itself need not be installed.
  */
-static int load_ffmpeg_engine(VideoEngine *engine, char *reason, size_t reason_size)
+static int load_settings(VideoEngine *engine, char *reason, size_t reason_size)
 {
     const Config *config = engine->config;
     EncodeSettings *settings = &engine->settings;
 
-    if (config->handbrake_preset[0] == '\0') {
-        snprintf(reason, reason_size, "HandBrake_presets_path is not configured");
-        return -1;
+    if (config->encode_settings[0] != '\0') {
+        snprintf(engine->settings_source, sizeof(engine->settings_source), "%s", config->encode_settings);
+        if (load_encode_settings(config->encode_settings, config->output_video_ext, settings) != 0) {
+            snprintf(reason, reason_size, "its settings are not valid");
+            return -1;
+        }
+        return 0;
     }
+    if (config->handbrake_preset[0] == '\0' || access(config->handbrake_preset, F_OK) != 0) {
+        snprintf(engine->settings_source, sizeof(engine->settings_source), "built-in settings");
+        default_encode_settings(settings, config->output_video_ext);
+        return 0;
+    }
+    snprintf(engine->settings_source, sizeof(engine->settings_source), "%s", config->handbrake_preset);
     if (load_handbrake_preset(config->handbrake_preset, settings) != 0) {
         snprintf(reason, reason_size, "the HandBrake preset cannot be read");
         return -1;
-    }
-    if (config->encoder_fallback != NULL) {
-        /* The same replacement HandBrake gets off macOS; see build_handbrake_command(). */
-        snprintf(settings->encoder, sizeof(settings->encoder), "%s", config->encoder_fallback);
-        snprintf(settings->speed, sizeof(settings->speed), "%s", SOFTWARE_SPEED);
-        settings->quality = software_quality(config->encoder_fallback);
-        settings->tune[0] = '\0';
-        settings->profile[0] = '\0';
-        settings->level[0] = '\0';
-    }
-    if (read_ffmpeg_build(&engine->ffmpeg) != 0) {
-        snprintf(reason, reason_size, "ffmpeg does not start");
-        return -1;
-    }
-    if (!ffmpeg_can_encode(engine, reason, reason_size)) return -1;
-    if (settings->unsupported[0] != '\0') {
-        snprintf(reason, reason_size, "it cannot apply %s", settings->unsupported);
-        return 1;
     }
     return 0;
 }
 
 /*
- * HandBrake unless the settings ask for ffmpeg. When the program asked for is
- * missing or cannot do what the preset wants, the other one is used, since
- * both follow the same preset; the log says so.
+ * Load what ffmpeg needs. Returns 0 when it can do everything the settings
+ * ask for, 1 when it has to leave something out or use another encoder
+ * (named in reason), and -1 when it cannot convert (reason says why).
+ */
+static int load_ffmpeg_engine(VideoEngine *engine, char *reason, size_t reason_size)
+{
+    EncodeSettings *settings = &engine->settings;
+    const char *encoder;
+    int result = 0;
+
+    if (load_settings(engine, reason, reason_size) != 0) return -1;
+    if (read_ffmpeg_build(&engine->ffmpeg) != 0) {
+        snprintf(reason, reason_size, "ffmpeg does not start");
+        return -1;
+    }
+    encoder = ffmpeg_video_encoder(settings->encoder);
+#if !defined(__APPLE__)
+    if (strncmp(settings->encoder, "vt_", 3) == 0) {
+        const char *software = software_encoder_for(settings->encoder);
+        log_message("WARNING", "The encoder '%s' works only on macOS; using %s", settings->encoder, software);
+        use_software_encoder(settings, software);
+        encoder = ffmpeg_video_encoder(software);
+    }
+#endif
+    if (encoder == NULL || !ffmpeg_has_encoder(&engine->ffmpeg, encoder)) {
+        const char *software = software_encoder_for(settings->encoder);
+        const char *replacement = software == NULL ? NULL : ffmpeg_video_encoder(software);
+        if (replacement == NULL || !ffmpeg_has_encoder(&engine->ffmpeg, replacement)) {
+            snprintf(reason, reason_size, "this ffmpeg has no encoder for '%s' (%s)", settings->encoder,
+                     replacement != NULL ? replacement : "unknown format");
+            return -1;
+        }
+        snprintf(reason, reason_size, "it has no encoder '%s', only %s", settings->encoder, replacement);
+        use_software_encoder(settings, software);
+        result = 1;
+    }
+    if (settings->unsupported[0] != '\0') {
+        size_t used = strlen(reason);
+        snprintf(reason + used, reason_size - used, "%sit cannot apply %s", used > 0 ? "; " : "",
+                 settings->unsupported);
+        result = 1;
+    }
+    return result;
+}
+
+/*
+ * ffmpeg, unless the preset or -e asks for HandBrake. An engine that was
+ * asked for is never replaced by the other, so what another program's update
+ * changes cannot reach the results. When neither was asked for, HandBrake
+ * steps in where ffmpeg is missing or cannot do all of a HandBrake preset.
  */
 void select_video_engine(VideoEngine *engine, const Config *config)
 {
-    char reason[512] = "";
-    int handbrake = program_on_path("HandBrakeCLI");
+    char reason[1024] = "";
+    int may_use_handbrake = config->video_engine == ENGINE_UNSET && program_on_path("HandBrakeCLI");
     int result;
 
     memset(engine, 0, sizeof(*engine));
     engine->config = config;
-    if (!config->video_enabled) return;
-    if (!config->use_ffmpeg && (handbrake || !ffmpeg_installed())) return;
+    snprintf(engine->settings_source, sizeof(engine->settings_source), "%s", config->handbrake_preset);
+    if (!config->video_enabled || config->video_engine == ENGINE_HANDBRAKE) return;
     if (!ffmpeg_installed()) {
-        log_message(handbrake ? "WARNING" : "ERROR", "ffmpeg and ffprobe are not both installed; %s",
-                    handbrake ? "using HandBrake instead" : "videos cannot be converted");
-        return;
+        snprintf(reason, sizeof(reason), "ffmpeg and ffprobe are not both installed");
+        result = -1;
+    } else {
+        result = load_ffmpeg_engine(engine, reason, sizeof(reason));
     }
-    result = load_ffmpeg_engine(engine, reason, sizeof(reason));
-    if (result != 0 && handbrake) {
+    if (result != 0 && may_use_handbrake) {
         log_message("WARNING", "Using HandBrake instead of ffmpeg: %s", reason);
         free_video_engine(engine);
+        snprintf(engine->settings_source, sizeof(engine->settings_source), "%s", config->handbrake_preset);
         return;
     }
-    if (result < 0) {
-        log_message("ERROR", "ffmpeg cannot convert the videos: %s", reason);
-        free_video_engine(engine);
-        /* Without HandBrake either, each video is reported as failed. */
-        return;
-    }
-    if (result > 0) log_message("WARNING", "ffmpeg converts without some preset settings: %s", reason);
-    if (!config->use_ffmpeg) log_message("WARNING", "HandBrakeCLI is not installed; using ffmpeg instead");
     engine->use_ffmpeg = 1;
+    engine->unusable = result < 0;
+    if (result < 0) log_message("ERROR", "ffmpeg cannot convert the videos: %s", reason);
+    if (result > 0) log_message("WARNING", "ffmpeg converts, but %s", reason);
 }
 
 void free_video_engine(VideoEngine *engine)
@@ -149,12 +168,18 @@ static int prepare_video(VideoJob *job, const VideoEngine *engine)
     struct stat info;
 
     if (!config->video_enabled) return 1;
-    if (require_regular_file(item->src_path, "video source", &info) != 0) return -1;
-    if (config->handbrake_preset[0] == '\0') {
-        log_message("ERROR", "HandBrake preset path is not configured");
+    if (engine->unusable) {
+        log_message("ERROR", "Video conversion failed for '%s'", item->src_path);
         return -1;
     }
-    if (require_regular_file(config->handbrake_preset, "HandBrake preset", &info) != 0) return -1;
+    if (require_regular_file(item->src_path, "video source", &info) != 0) return -1;
+    if (!engine->use_ffmpeg) {
+        if (config->handbrake_preset[0] == '\0') {
+            log_message("ERROR", "HandBrake preset path is not configured");
+            return -1;
+        }
+        if (require_regular_file(config->handbrake_preset, "HandBrake preset", &info) != 0) return -1;
+    }
     if (mkdir_p(item->dst_dir) != 0) {
         log_message("ERROR", "Unable to create destination directory '%s': %s",
                     item->dst_dir, strerror(errno));
@@ -248,7 +273,7 @@ int decide_video_jobs(const VideoEngine *engine, size_t video_count,
         jobs = config->video_jobs;
         snprintf(reason, reason_size, "fixed %d", config->video_jobs);
     } else {
-        const char *encoder = config->handbrake_encoder;
+        const char *encoder = engine->use_ffmpeg ? engine->settings.encoder : config->handbrake_encoder;
         char chip[128];
         int engines;
         int cpu_limit;
@@ -257,7 +282,7 @@ int decide_video_jobs(const VideoEngine *engine, size_t video_count,
 
         engines = detect_video_encode_engines(chip, sizeof(chip));
         if (config->video_encode_engines > 0) engines = config->video_encode_engines;
-        if (config->encoder_fallback != NULL) {
+        if (!engine->use_ffmpeg && config->encoder_fallback != NULL) {
             snprintf(reason, reason_size, "auto: %s instead of '%s' uses every core, one job",
                      config->encoder_fallback, encoder);
         } else if (strncmp(encoder, "vt_", 3) != 0) {
@@ -569,7 +594,7 @@ size_t run_video_pool(ItemList *list, const VideoEngine *engine, int jobs,
                    item->name, engine->config->output_video_ext);
             fflush(stdout);
             if (get_monotonic_time(&job->started_at) != 0 ||
-                build_video_command(job, engine, engine->config->handbrake_hw_decode) != 0 ||
+                build_video_command(job, engine, engine->config->hw_decode) != 0 ||
                 start_video_job(job, (size_t)slot) != 0) {
                 if (finish_video(item, job->output_path, job->temporary_path, -1) != 0) failures++;
                 job->pid = -1;

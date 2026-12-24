@@ -61,20 +61,6 @@ static void read_list(const JsonValue *preset, const char *key, const char *pref
     }
 }
 
-/* Whether name is one of the entries of "a,b,c". */
-int name_in_list(const char *name, const char *list)
-{
-    size_t length = strlen(name);
-
-    while (*list != '\0') {
-        size_t entry = strcspn(list, ",");
-        if (entry == length && strncasecmp(list, name, length) == 0) return 1;
-        list += entry;
-        if (*list == ',') list++;
-    }
-    return 0;
-}
-
 static void add_unsupported(EncodeSettings *settings, const char *what)
 {
     size_t used = strlen(settings->unsupported);

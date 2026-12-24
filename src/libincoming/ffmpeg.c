@@ -31,13 +31,20 @@ int ffmpeg_installed(void)
 int read_ffmpeg_build(FfmpegBuild *build)
 {
     char *options[] = {"ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-h", "long", NULL};
+    char *hevc[] = {"ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-h", "encoder=hevc_videotoolbox", NULL};
     char *encoders[] = {"ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-encoders", NULL};
 
     build->encoders = malloc(PROBE_OUTPUT_SIZE);
     if (build->encoders == NULL) return -1;
-    /* ffmpeg 5.1 renamed the option, and later versions dropped the old name. */
-    build->has_fps_mode = run_capture(options, build->encoders, PROBE_OUTPUT_SIZE) == 0 &&
-                          strstr(build->encoders, "-fps_mode") != NULL;
+    /*
+     * Ask this ffmpeg what it understands instead of comparing version
+     * numbers. 5.1 renamed -vsync, and later versions dropped the old name.
+     */
+    build->has_fps_mode = run_capture(options, build->encoders, PROBE_OUTPUT_SIZE) != 0 ||
+                          strstr(build->encoders, "-fps_mode") != NULL ||
+                          strstr(build->encoders, "-vsync") == NULL;
+    build->has_prio_speed = run_capture(hevc, build->encoders, PROBE_OUTPUT_SIZE) == 0 &&
+                            strstr(build->encoders, "-prio_speed") != NULL;
     if (run_capture(encoders, build->encoders, PROBE_OUTPUT_SIZE) != 0) {
         free_ffmpeg_build(build);
         return -1;
@@ -64,8 +71,11 @@ int ffmpeg_has_encoder(const FfmpegBuild *build, const char *name)
     return 0;
 }
 
-/* The ffmpeg encoder for HandBrake's VideoEncoder name, or NULL. */
-const char *ffmpeg_video_encoder(const char *handbrake_name)
+/*
+ * The ffmpeg encoder for EncodeSettings.encoder, or NULL. The names there are
+ * the ones HandBrake presets use, since those tell bit depths apart.
+ */
+const char *ffmpeg_video_encoder(const char *encoder)
 {
     static const char *const names[][2] = {
         {"vt_h264", "h264_videotoolbox"},
@@ -76,7 +86,7 @@ const char *ffmpeg_video_encoder(const char *handbrake_name)
     };
     size_t i;
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        if (strcmp(handbrake_name, names[i][0]) == 0) return names[i][1];
+        if (strcmp(encoder, names[i][0]) == 0) return names[i][1];
     }
     return NULL;
 }
@@ -193,11 +203,9 @@ int probe_media(const char *path, MediaInfo *info)
     arg_list_add(&command, "-v");
     arg_list_add(&command, "error");
     arg_list_add_all(&command, input_safety);
-    arg_list_add(&command, "-show_entries");
-    arg_list_add(&command, "format=duration:stream=index,codec_type,codec_name,profile,width,height,"
-                 "pix_fmt,color_primaries,color_transfer,color_space,field_order,sample_aspect_ratio,avg_frame_rate,r_frame_rate,channels,"
-                 "sample_rate:stream_tags=language:stream_disposition=attached_pic:"
-                 "stream_side_data=rotation");
+    /* Everything: the names -show_entries takes differ between versions. */
+    arg_list_add(&command, "-show_format");
+    arg_list_add(&command, "-show_streams");
     arg_list_add(&command, "-of");
     arg_list_add(&command, "json");
     arg_list_addf(&command, "file:%s", path);
@@ -517,8 +525,8 @@ static int h264_level_limits(const EncodeSettings *settings, int *rate, int *buf
     return -1;
 }
 
-static void add_video_encoder(ArgList *command, const EncodeSettings *settings, const MediaInfo *info,
-                              int hw_frames)
+static void add_video_encoder(ArgList *command, const EncodeSettings *settings,
+                              const FfmpegBuild *build, const MediaInfo *info, int hw_frames)
 {
     const char *encoder = ffmpeg_video_encoder(settings->encoder);
     int videotoolbox = strncmp(settings->encoder, "vt_", 3) == 0;
@@ -550,7 +558,7 @@ static void add_video_encoder(ArgList *command, const EncodeSettings *settings, 
             arg_list_add(command, "-q:v");
             arg_list_addf(command, "%g", quality);
         }
-        if (strcasecmp(settings->speed, "speed") == 0) {
+        if (strcasecmp(settings->speed, "speed") == 0 && build->has_prio_speed) {
             arg_list_add(command, "-prio_speed");
             arg_list_add(command, "1");
         }
@@ -944,7 +952,7 @@ void build_ffmpeg_command(ArgList *command, const EncodeSettings *settings,
         arg_list_add(command, "-filter:v");
         arg_list_add(command, filters);
     }
-    add_video_encoder(command, settings, info, hw_frames);
+    add_video_encoder(command, settings, build, info, hw_frames);
     /*
      * Every frame keeps its own time, on HandBrake's clock. Without this ffmpeg
      * makes the frame rate constant for MP4, repeating a frame for every tick.

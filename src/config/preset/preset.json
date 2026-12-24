@@ -10,9 +10,8 @@
 
 "video_process":{
     "video_process_toggle":true,
-    "deafult_encoder_is_HandBrake":null,
-    "HandBrake_presets_path": ".config/incoming/handbrake_preset.json",
-    "HandBrake_hw_decoding": true,
+    "video_engine":"ffmpeg",
+    "hardware_decoding":true,
     "parallel_encoding":{
         "mode":"auto",
         "jobs":2,
@@ -22,8 +21,21 @@
     },
     "output_video_ext":".mp4",
     "ffmpeg":{
-        "use_ffmpeg_toggle":false
-    }
+        "codec":"h265",
+        "bit_depth":8,
+        "hardware_encoder":true,
+        "hardware_quality":50,
+        "software_quality":24,
+        "software_speed":"fast",
+        "max_width":0,
+        "max_height":0,
+        "max_frame_rate":0,
+        "crop_black_borders":false,
+        "deinterlace":false,
+        "subtitles":false,
+        "audio_bitrate":320
+    },
+    "HandBrake_presets_path":".config/incoming/handbrake_preset.json"
 
 },
 "image_process":{

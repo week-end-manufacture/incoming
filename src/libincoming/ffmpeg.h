@@ -1,9 +1,9 @@
-/* Encoding with ffmpeg the way HandBrake would for the same preset. */
+/* Encoding with ffmpeg. Settings from a HandBrake preset give what HandBrake would. */
 #ifndef INCOMING_FFMPEG_H
 #define INCOMING_FFMPEG_H
 
 #include "common.h"
-#include "hbpreset.h"
+#include "encode.h"
 #include "process.h"
 
 #define MAX_MEDIA_TRACKS 32
@@ -41,12 +41,13 @@ typedef struct {
 typedef struct {
     char *encoders;
     int has_fps_mode;
+    int has_prio_speed;    /* hevc_videotoolbox, from ffmpeg 6.0 */
 } FfmpegBuild;
 
 int ffmpeg_installed(void);
 int read_ffmpeg_build(FfmpegBuild *build);
 void free_ffmpeg_build(FfmpegBuild *build);
-const char *ffmpeg_video_encoder(const char *handbrake_name);
+const char *ffmpeg_video_encoder(const char *encoder);
 int ffmpeg_has_encoder(const FfmpegBuild *build, const char *name);
 int probe_media(const char *path, MediaInfo *info);
 void build_ffmpeg_command(ArgList *command, const EncodeSettings *settings,

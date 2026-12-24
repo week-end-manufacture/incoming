@@ -166,7 +166,7 @@ int apply_preset_file(Config *config, const char *path)
         char engine[32];
         if (setting_string(preset, "video_engine", engine, sizeof(engine)) == 0 &&
             parse_video_engine(engine, &config->video_engine) != 0) {
-            log_message("WARNING", "video_engine must be ffmpeg or handbrake, not '%s'", engine);
+            log_message("WARNING", "video_engine must be handbrake or ffmpeg, not '%s'", engine);
         }
     }
     apply_parallel_settings(config, preset);

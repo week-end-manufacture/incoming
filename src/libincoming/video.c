@@ -16,15 +16,19 @@
 
 /*
  * Where the settings come from: the preset's own "ffmpeg" settings, else the
- * HandBrake preset file it names, else the built-in ones. Only the file is
- * read; HandBrake itself need not be installed.
+ * HandBrake preset file it names, else the built-in ones. When ffmpeg stands
+ * in for HandBrake, the HandBrake preset comes first. Only the file is read;
+ * HandBrake itself need not be installed.
  */
 static int load_settings(VideoEngine *engine, char *reason, size_t reason_size)
 {
     const Config *config = engine->config;
     EncodeSettings *settings = &engine->settings;
+    int has_handbrake_preset = config->handbrake_preset[0] != '\0' &&
+                               access(config->handbrake_preset, F_OK) == 0;
 
-    if (config->encode_settings[0] != '\0') {
+    if (config->encode_settings[0] != '\0' &&
+        (config->video_engine == ENGINE_FFMPEG || !has_handbrake_preset)) {
         snprintf(engine->settings_source, sizeof(engine->settings_source), "%s", config->encode_settings);
         if (load_encode_settings(config->encode_settings, config->output_video_ext, settings) != 0) {
             snprintf(reason, reason_size, "its settings are not valid");
@@ -32,7 +36,7 @@ static int load_settings(VideoEngine *engine, char *reason, size_t reason_size)
         }
         return 0;
     }
-    if (config->handbrake_preset[0] == '\0' || access(config->handbrake_preset, F_OK) != 0) {
+    if (!has_handbrake_preset) {
         snprintf(engine->settings_source, sizeof(engine->settings_source), "built-in settings");
         default_encode_settings(settings, config->output_video_ext);
         return 0;
@@ -92,32 +96,28 @@ static int load_ffmpeg_engine(VideoEngine *engine, char *reason, size_t reason_s
 }
 
 /*
- * ffmpeg, unless the preset or -e asks for HandBrake. An engine that was
- * asked for is never replaced by the other, so what another program's update
- * changes cannot reach the results. When neither was asked for, HandBrake
- * steps in where ffmpeg is missing or cannot do all of a HandBrake preset.
+ * HandBrake, unless the preset or -e asks for ffmpeg. ffmpeg is never replaced
+ * by HandBrake, so an update of HandBrake cannot reach its results. ffmpeg
+ * stands in for a HandBrake that is not installed.
  */
 void select_video_engine(VideoEngine *engine, const Config *config)
 {
     char reason[1024] = "";
-    int may_use_handbrake = config->video_engine == ENGINE_UNSET && program_on_path("HandBrakeCLI");
     int result;
 
     memset(engine, 0, sizeof(*engine));
     engine->config = config;
     snprintf(engine->settings_source, sizeof(engine->settings_source), "%s", config->handbrake_preset);
-    if (!config->video_enabled || config->video_engine == ENGINE_HANDBRAKE) return;
+    if (!config->video_enabled) return;
+    if (config->video_engine == ENGINE_HANDBRAKE) {
+        if (program_on_path("HandBrakeCLI") || !ffmpeg_installed()) return;
+        log_message("WARNING", "HandBrakeCLI is not installed; using ffmpeg instead");
+    }
     if (!ffmpeg_installed()) {
         snprintf(reason, sizeof(reason), "ffmpeg and ffprobe are not both installed");
         result = -1;
     } else {
         result = load_ffmpeg_engine(engine, reason, sizeof(reason));
-    }
-    if (result != 0 && may_use_handbrake) {
-        log_message("WARNING", "Using HandBrake instead of ffmpeg: %s", reason);
-        free_video_engine(engine);
-        snprintf(engine->settings_source, sizeof(engine->settings_source), "%s", config->handbrake_preset);
-        return;
     }
     engine->use_ffmpeg = 1;
     engine->unusable = result < 0;

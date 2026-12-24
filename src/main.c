@@ -32,7 +32,7 @@ static void print_usage(void)
     puts("  -u, --unlink              Delete processed source files");
     puts("  -n, --dry-run             Show what would happen; change nothing");
     puts("  -j, --video_jobs N|auto   Videos converted at once (default: preset)");
-    puts("  -e, --video_engine NAME   ffmpeg or handbrake (default: preset, else ffmpeg)");
+    puts("  -e, --video_engine NAME   handbrake or ffmpeg (default: preset, else handbrake)");
     puts("  -J, --image_jobs N|auto   Images converted at once (default: preset, else auto)");
     puts("  -v, --version             Show version");
     puts("  -h, --help                Show this help");
@@ -431,7 +431,7 @@ int main(int argc, char **argv)
     }
     if (video_engine_option != NULL) {
         if (parse_video_engine(video_engine_option, &config.video_engine) != 0) {
-            log_message("ERROR", "--video_engine must be ffmpeg or handbrake");
+            log_message("ERROR", "--video_engine must be handbrake or ffmpeg");
             fclose(log_file);
             return 2;
         }

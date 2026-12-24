@@ -10,7 +10,7 @@
 
 "video_process":{
     "video_process_toggle":true,
-    "video_engine":"ffmpeg",
+    "video_engine":"handbrake",
     "hardware_decoding":true,
     "parallel_encoding":{
         "mode":"auto",

@@ -14,7 +14,7 @@ license: MIT
 description: |-
   Convert images and videos, extract archives, and organize files.
   incoming scans a folder, converts images with ImageMagick and videos with
-  ffmpeg or HandBrake, extracts ZIP, RAR and 7z archives, and copies everything else.
+  HandBrake, extracts ZIP, RAR and 7z archives, and copies everything else.
 
 contents:
   - src: ${PKG_BINARY}
@@ -35,27 +35,27 @@ scripts:
 
 # The program itself is statically linked and needs no library. The converters
 # are only recommended where the format allows it, so a system without
-# ffmpeg (or one that only sorts files) can still install the package.
+# HandBrake (or one that only sorts files) can still install the package.
 overrides:
   deb:
     recommends:
       - imagemagick
+      - handbrake-cli
       - ffmpeg
       - unzip
       - 7zip | p7zip-full
     suggests:
-      - handbrake-cli
       - unrar | 7zip-rar
       - libimage-exiftool-perl
       - xdg-utils
   rpm:
     recommends:
       - ImageMagick
-      - /usr/bin/ffmpeg
+      - HandBrake-cli
+      - /usr/bin/ffprobe
       - unzip
       - /usr/bin/7z
     suggests:
-      - HandBrake-cli
       - unrar
       - perl-Image-ExifTool
       - xdg-utils
@@ -71,6 +71,7 @@ overrides:
   archlinux:
     depends:
       - imagemagick
+      - handbrake-cli
       - ffmpeg
       - unzip
       - 7zip

@@ -71,8 +71,7 @@ typedef struct {
     size_t capacity;
 } ItemList;
 
-/* ENGINE_UNSET: ffmpeg, or HandBrake where ffmpeg cannot do what the preset asks for. */
-typedef enum { ENGINE_UNSET, ENGINE_FFMPEG, ENGINE_HANDBRAKE } EngineChoice;
+typedef enum { ENGINE_HANDBRAKE, ENGINE_FFMPEG } EngineChoice; /* the first is the default */
 
 typedef struct {
     char src_dir[MAX_PATH_LEN];

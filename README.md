@@ -33,11 +33,11 @@ and converts real images, archives and videos with that system's own tools.
 | macOS | Apple silicon | Homebrew | Yes | Yes, with hardware encoding |
 | Ubuntu 22.04, 24.04, 26.04 | x86_64, arm64 | deb | Tested | Tested |
 | Debian 12, 13 | x86_64, arm64 | deb | Tested | Tested |
-| Fedora 44, 45 | x86_64, arm64 | rpm | Tested | Tested, with ffmpeg from RPM Fusion |
+| Fedora 44, 45 | x86_64, arm64 | rpm | Tested | Tested, with HandBrake from RPM Fusion |
 | Arch Linux | x86_64 | pkg.tar.zst | Tested | Tested |
 | Alpine 3.25 | x86_64, arm64 | apk | Tested | Tested |
-| Rocky Linux 9, 10 | x86_64, arm64 | rpm, with EPEL | Tested | Not tested; needs an ffmpeg with x265 |
-| openSUSE Tumbleweed | x86_64, arm64 | rpm | Tested | Not tested; needs ffmpeg from Packman |
+| Rocky Linux 9, 10 | x86_64, arm64 | rpm, with EPEL | Tested | No HandBrake package |
+| openSUSE Tumbleweed | x86_64, arm64 | rpm | Tested | Not tested; HandBrake is in Packman |
 | Linux with Homebrew | x86_64, arm64 | Homebrew | Installs; only copying tested | Not tested |
 | Other Linux distributions | x86_64, arm64 | tar.gz | Not tested | Not tested |
 
@@ -50,9 +50,9 @@ Notes on speed and hardware:
   In a container or a systemd service, only the CPUs and memory that it is
   allowed to use count.
 - Hardware video encoding (VideoToolbox) is macOS only. On Linux the example
-  settings encode in software with x265, which is slower. For an NVIDIA,
-  Intel or AMD encoder, set `video_engine` to `handbrake` and use a HandBrake
-  preset with that encoder.
+  preset is encoded in software with x265, which is slower. For an NVIDIA,
+  Intel or AMD encoder, export a preset with that encoder from HandBrake and
+  set `HandBrake_presets_path` to it.
 
 ## Features
 
@@ -61,7 +61,7 @@ Notes on speed and hardware:
   The decoder is chosen from the file extension, never from the file's
   content, so a `.jpg` that is really SVG, PostScript or PDF is rejected, and
   memory, size and time limits stop oversized or crafted images
-- Convert videos with ffmpeg, or with HandBrakeCLI and a HandBrake preset
+- Convert videos with HandBrakeCLI and a HandBrake preset, or with ffmpeg alone
 - Extract ZIP, RAR, and 7z archives
 - Copy files with unknown extensions without conversion
 - Configure output extensions and image quality
@@ -90,8 +90,9 @@ The default video extensions are:
 `.asf`, `.avi`, `.flv`, `.mkv`, `.mov`, `.mp4`, `.mpeg`, `.ts`, `.webm`,
 `.wmv`, `.m4v`, `.mpg`, `.mts`, `.m2ts`, `.vob`, `.evo`
 
-Videos are converted to `.mp4` with ffmpeg by default. See
-[Video Engine](#video-engine) for the settings, and for using HandBrakeCLI.
+Videos are converted to `.mp4` by default and encoded according to the
+configured HandBrake preset. HandBrakeCLI does this by default; see
+[Video Engine](#video-engine) for ffmpeg, which works without HandBrake.
 
 ### Archives
 
@@ -163,7 +164,7 @@ The required commands depend on the file types being processed.
 | Feature | Command |
 | --- | --- |
 | Image conversion | `magick` or `convert` (ImageMagick) |
-| Video conversion | `ffmpeg` and `ffprobe` 4.4 or later, or `HandBrakeCLI` with the `handbrake` engine |
+| Video conversion | `HandBrakeCLI`, or `ffmpeg` and `ffprobe` 4.4 or later |
 | ZIP extraction | `unzip` |
 | RAR extraction | `unrar`, or `7z`/`7zz` with RAR support |
 | 7z extraction | `7z`, `7zz` or `7za` |
@@ -171,19 +172,19 @@ The required commands depend on the file types being processed.
 On macOS with Homebrew:
 
 ```sh
-brew install imagemagick sevenzip ffmpeg
+brew install imagemagick handbrake sevenzip ffmpeg
 ```
 
 On Debian or Ubuntu:
 
 ```sh
-sudo apt install imagemagick ffmpeg unzip 7zip
+sudo apt install imagemagick handbrake-cli ffmpeg unzip 7zip
 ```
 
 `unzip` is included with macOS. For RAR, 7-Zip is used when there is no
 `unrar`; Debian and Ubuntu package its RAR support separately as `7zip-rar`.
 
-`ffprobe` (part of `ffmpeg`) is also used by `--unlink` to check a converted video's
+`ffprobe` (part of `ffmpeg`) is used by `--unlink` to check a converted video's
 duration before its source is deleted.
 
 ## Installation
@@ -210,16 +211,16 @@ distribution has. Some do not have all of them:
 
 - Debian, Ubuntu: name the converters as well, because apt can leave out
   recommended packages without saying so:
-  `sudo apt install ./incoming_*.deb imagemagick ffmpeg unzip 7zip`
-- Fedora: the full `ffmpeg` comes from
-  [RPM Fusion](https://rpmfusion.org/Configuration) (free). Enable it, then run
-  `sudo dnf install --allowerasing ./incoming-*.rpm ffmpeg`, which replaces
-  Fedora's reduced `ffmpeg-free`.
+  `sudo apt install ./incoming_*.deb imagemagick handbrake-cli ffmpeg unzip 7zip`
+- Fedora: HandBrake comes from [RPM Fusion](https://rpmfusion.org/Configuration)
+  (free). Enable it, then run
+  `sudo dnf install --allowerasing ./incoming-*.rpm HandBrake-cli`, which also
+  replaces Fedora's reduced `ffmpeg-free` with the full `ffmpeg`.
 - Rocky Linux: run `sudo dnf install epel-release` first, for ImageMagick.
-  Videos need an `ffmpeg` with x265, which EPEL does not have.
-- openSUSE: an `ffmpeg` with x265 comes from the Packman repository.
-
-HandBrakeCLI is needed only for the `handbrake` engine.
+  There is no HandBrake package. Videos need an `ffmpeg` with x265, which EPEL
+  does not have.
+- openSUSE: HandBrake comes from the Packman repository.
+- Alpine: enable the community repository and add `handbrake`.
 
 Then copy the example settings to your home folder:
 
@@ -350,9 +351,9 @@ The C implementation reads these preset keys:
 | `video_process.output_video_ext` | string | `.mp4` | Video output extension |
 | `remove_all_exif_data` | boolean | `false` | Remove EXIF, XMP, IPTC and comments; the colour (ICC) profile is kept |
 | `remove_only_gps_exif_data` | boolean | `false` | Remove only location (GPS) data with `exiftool`; without `exiftool`, all EXIF is removed instead |
-| `video_process.video_engine` | string | `ffmpeg` | `ffmpeg` or `handbrake`; see Video Engine |
+| `video_process.video_engine` | string | `handbrake` | `handbrake` or `ffmpeg`; see Video Engine |
 | `video_process.hardware_decoding` | boolean | `true` | On macOS, decode on the media engine (VideoToolbox); `HandBrake_hw_decoding` is its older name |
-| `video_process.ffmpeg` | object | none | Video settings; see Video Engine |
+| `video_process.ffmpeg` | object | none | Video settings of the `ffmpeg` engine; see Video Engine |
 | `HandBrake_presets_path` | string | none | HandBrake preset JSON path, for the `handbrake` engine |
 | `video_process.parallel_encoding.mode` | string | `auto` | `auto`, `fixed` or `off`; see Concurrent Video Encoding |
 | `video_process.parallel_encoding.jobs` | integer | `2` | Videos converted at once in `fixed` mode (1-16) |
@@ -362,8 +363,15 @@ The C implementation reads these preset keys:
 
 ### Video Engine
 
-ffmpeg converts videos. HandBrake need not be installed, and a HandBrake update
-changes nothing: the settings are in the preset, in `video_process.ffmpeg`.
+HandBrakeCLI converts videos by default, with the HandBrake preset in
+`HandBrake_presets_path`. To convert with ffmpeg instead, set `video_engine` to
+`ffmpeg`, or add `-e ffmpeg` for one run (`-e handbrake` for the opposite).
+
+#### ffmpeg
+
+The `ffmpeg` engine does not depend on HandBrake. HandBrake need not be
+installed, it is never started, and an update of it changes nothing: the
+settings are in the preset, in `video_process.ffmpeg`.
 
 ```json
 "video_engine":"ffmpeg",
@@ -411,13 +419,13 @@ padding, burned-in subtitles, grayscale, upscaling, WebM and two-pass encoding.
 An encoder ffmpeg does not have is replaced by the software encoder for the same
 format. Without that file either, H.265 with the defaults above is used.
 
-#### Using HandBrake Instead
+When ffmpeg is missing or cannot encode the format, the videos fail and the log
+says why.
 
-Set `video_engine` to `handbrake`, or add `-e handbrake` for one run. An engine
-that is named in the preset or with `-e` is never replaced by the other: when
-it is missing, the videos fail and the log says why. Only when neither names an
-engine does HandBrakeCLI step in, if it is installed, where ffmpeg is missing or
-cannot do everything the HandBrake preset asks for.
+#### HandBrake
+
+When HandBrakeCLI is not installed, ffmpeg stands in for it with the same
+HandBrake preset, and the log says so.
 
 If the HandBrake preset path is relative, `$HOME` is prepended. An example
 preset is included at:
@@ -510,7 +518,7 @@ incoming [options]
 | `-n`, `--dry-run` | Show what each file would become, changing nothing |
 | `-j N`, `--video_jobs N` | Convert up to `N` videos at once (`auto` uses the preset rules) |
 | `-J N`, `--image_jobs N` | Convert up to `N` images at once (`auto`: one per performance core) |
-| `-e NAME`, `--video_engine NAME` | Convert videos with `ffmpeg` or `handbrake` |
+| `-e NAME`, `--video_engine NAME` | Convert videos with `handbrake` or `ffmpeg` |
 | `-v`, `--version` | Print the version |
 | `-h`, `--help` | Print help |
 

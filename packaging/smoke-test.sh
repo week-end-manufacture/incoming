@@ -59,9 +59,7 @@ incoming --version
 work=$(mktemp -d)
 cp -Rp "$SAMPLES/files" "$work/in"
 video=no
-# Every distribution's ffmpeg must work, as long as it was built with x265.
-if ffmpeg -v error -encoders 2>/dev/null | grep -q libx265; then
-    ffmpeg -version | head -n 1
+if command -v HandBrakeCLI >/dev/null 2>&1; then
     video=yes
     cp -Rp "$SAMPLES/video" "$work/in/video"
 fi
@@ -82,13 +80,13 @@ check_videos() {
         case "$seconds" in 1.9* | 2.*) ;; *) echo "$1/$name.mp4 lasts '$seconds' s, not 2" >&2; exit 1 ;; esac
     done
 }
-if [ $video = yes ]; then
-    check_videos "$work/out/video"
+if [ $video = yes ]; then check_videos "$work/out/video"; fi
+# The ffmpeg engine must work with every distribution's ffmpeg that has x265.
+if ffmpeg -v error -encoders 2>/dev/null | grep -q libx265; then
+    ffmpeg -version | head -n 1
+    incoming -e ffmpeg -i "$SAMPLES/video" -o "$work/out-ffmpeg" || { cat "$HOME/.config/log/incoming.log"; exit 1; }
+    check_videos "$work/out-ffmpeg"
     grep -q "Video command: ffmpeg" "$HOME/.config/log/incoming.log"
-fi
-if command -v HandBrakeCLI >/dev/null 2>&1; then
-    incoming -e handbrake -i "$SAMPLES/video" -o "$work/out-handbrake" || { cat "$HOME/.config/log/incoming.log"; exit 1; }
-    check_videos "$work/out-handbrake"
 fi
 # Nothing may be deleted from the source unless its output checks out.
 incoming --unlink -i "$work/in" -o "$work/out-unlink"

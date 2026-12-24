@@ -805,7 +805,9 @@ check "encoder, speed and quality" 'has_args "-c:v libx264 .*-preset fast .*-crf
 check "key frames like HandBrake" 'has_args "-g 300 .*-keyint_min 30 "'
 check "level limits the bit rate too" 'has_args "vbv-maxrate=62500:vbv-bufsize=78125"'
 check "frames keep their times" 'has_args "-enc_time_base:v 1:90000 -fps_mode:v vfr "'
-check "aac copied, pcm encoded" 'has_args "-map 0:1 -c:a:0 copy " && has_args "-map 0:2 -c:a:1 aac "'
+# Like HandBrake, Apple's AAC encoder on macOS and ffmpeg's own elsewhere.
+if [ "$(uname -s)" = Darwin ]; then AAC=aac_at; else AAC=aac; fi
+check "aac copied, pcm encoded" 'has_args "-map 0:1 -c:a:0 copy " && has_args "-map 0:2 -c:a:1 $AAC "'
 check "no filters needed" '! has_args "-filter:v"'
 check "metadata, chapters and streaming order" 'has_args "-map_metadata 0 -map_chapters 0 " && has_args "+faststart"'
 check "only local files are opened" 'has_args "-protocol_whitelist file "'

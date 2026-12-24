@@ -332,7 +332,9 @@ static int round_nearest(double value, int modulus)
 
 /*
  * The output size, as HandBrake computes it: never larger than the source,
- * inside max_width x max_height, with the shape kept.
+ * inside max_width x max_height, with the shape kept. With "auto" pixels
+ * (separate_limits) a 1080x1920 video limited to 1920x1080 is stored as
+ * 1080x1080 and shown in its own shape, which keeps more detail than 608x1080.
  */
 static void output_size(const EncodeSettings *settings, const MediaInfo *info,
                         int source_width, int source_height, int *width, int *height)
@@ -352,6 +354,11 @@ static void output_size(const EncodeSettings *settings, const MediaInfo *info,
     if (max_height <= 0 || max_height > source_height) max_height = source_height;
     max_width = round_down(max_width, modulus);
     max_height = round_down(max_height, modulus);
+    if (settings->separate_limits) {
+        *width = max_width < 32 ? 32 : max_width;
+        *height = max_height < 32 ? 32 : max_height;
+        return;
+    }
     *width = round_nearest(wanted_width, modulus);
     *height = settings->square_pixels ? round_nearest(*width / shape, modulus) :
                                         round_nearest(source_height, modulus);

@@ -492,7 +492,9 @@ static int complete_video_job(VideoJob *job, const VideoEngine *engine, int resu
     char completed_timestamp[32];
     char processing_time[32];
 
-    if (result != 0) {
+    if (result != 0 && terminate_requested) {
+        log_message("WARNING", "Stopped while converting '%s'", job->item->src_path);
+    } else if (result != 0) {
         log_message("ERROR", "%s process failed: %s", video_engine_name(engine), job->last_status);
     }
     if (get_monotonic_time(&completed_at) != 0) completed_at = job->started_at;

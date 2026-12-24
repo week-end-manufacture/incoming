@@ -831,6 +831,13 @@ hb_preset '"PictureWidth":1280,"PictureHeight":720,"VideoFramerate":"30","VideoF
 FFPROBE_JSON="$WORK/60.json"; probe_json "$(video_stream 3840 2160 60/1)" "$FFPROBE_JSON"
 run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o1"
 check "limits size and frame rate" 'has_args "-filter:v fps=30.000000,scale=1280:720:flags=lanczos+accurate_rnd " && has_args "-g 300 "'
+FFPROBE_JSON="$WORK/portrait.json"; probe_json "$(video_stream 3840 2160 30/1 ',"side_data_list":[{"rotation":-90}]')" "$FFPROBE_JSON"
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o1p"
+check "portrait: each side limited on its own, like HandBrake" 'has_args "scale=1280:720:"'
+hb_preset '"PictureWidth":1280,"PictureHeight":720,"PicturePAR":"off",'
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o1s"
+check "portrait with square pixels: keeps its shape" 'has_args "scale=406:720:"'
+hb_preset '"PictureWidth":1280,"PictureHeight":720,"VideoFramerate":"30","VideoFramerateMode":"pfr",'
 FFPROBE_JSON="$WORK/24.json"; probe_json "$(video_stream 640 480 24000/1001)" "$FFPROBE_JSON"
 run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o2"
 check "smaller sources are left alone" '! has_args "-filter:v"'

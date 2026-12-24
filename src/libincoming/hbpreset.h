@@ -42,6 +42,7 @@ typedef struct {
     int max_height;
     int modulus;
     int square_pixels;
+    int separate_limits;  /* limit width and height each on its own; the pixels change shape */
     int deinterlace;      /* deinterlace interlaced sources */
     int deinterlace_all;  /* ... and everything else too */
 

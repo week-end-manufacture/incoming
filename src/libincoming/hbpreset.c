@@ -298,6 +298,7 @@ int load_handbrake_preset(const char *path, EncodeSettings *settings)
     text[0] = '\0';
     read_text(preset, "PicturePAR", text, sizeof(text));
     settings->square_pixels = strcasecmp(text, "off") == 0;
+    settings->separate_limits = text[0] == '\0' || strcasecmp(text, "auto") == 0;
     text[0] = '\0';
     read_text(preset, "PictureDeinterlaceFilter", text, sizeof(text));
     settings->deinterlace = text[0] != '\0' && strcasecmp(text, "off") != 0;

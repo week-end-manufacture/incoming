@@ -710,6 +710,199 @@ run -i "$T/in" -o "$T/out-own"; status=$?
 check "exit status 0" '[ $status -eq 0 ]'
 check "any other encoder is left alone" '! grep -q -- "--encoder" "$WORK/handbrake.args"'
 
+echo "HandBrake is told which preset to use unless it is marked as default"
+new_home hbname
+T="$WORK/hbname"; mkdir -p "$T/in"; echo v > "$T/in/clip.mov"
+echo '{"PresetList":[{"Folder":true,"PresetName":"Mine","ChildrenArray":[{"PresetName":"My 4K","Default":false,"VideoEncoder":"nvenc_h265"}]}]}' > "$HOME/.config/incoming/handbrake_preset.json"
+reset_handbrake_log
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "preset named" 'grep -q -- "--preset My 4K" "$WORK/handbrake.args"'
+echo '{"PresetList":[{"PresetName":"Other","VideoEncoder":"x264"},{"PresetName":"Mine","Default":true,"VideoEncoder":"nvenc_h265"}]}' > "$HOME/.config/incoming/handbrake_preset.json"
+reset_handbrake_log
+run -i "$T/in" -o "$T/out-default"; status=$?
+check "default preset: not named" '[ $status -eq 0 ] && ! grep -q -- "--preset " "$WORK/handbrake.args"'
+check "default preset: its encoder counts, not the first one's" 'log_has "nvenc_h265"'
+
+# --- ffmpeg engine ----------------------------------------------------------
+# ffmpeg [-hwaccel ...] -i file:SRC ... file:OUT : copy SRC to OUT and report
+# progress. Arguments go to $FFMPEG_ARGS. By the name of the source:
+# broken* fails, hwfail* fails with hardware decoding, short* stops early.
+# FFMPEG_OLD: a version from before -fps_mode. FFMPEG_NO: an encoder it lacks.
+FFBIN="$WORK/ffbin"; mkdir -p "$FFBIN"
+cat > "$FFBIN/ffmpeg" <<'EOF'
+#!/bin/sh
+case " $* " in
+*" -encoders "*)
+    for name in libx264 libx265 libsvtav1 hevc_videotoolbox h264_videotoolbox aac aac_at ac3 libopus; do
+        [ "$name" = "${FFMPEG_NO:-}" ] || echo " V....D $name  description"
+    done
+    exit 0 ;;
+*" -h long "*) echo "-vsync  set video sync"; [ -n "${FFMPEG_OLD:-}" ] || echo "-fps_mode  set framerate mode"; exit 0 ;;
+*cropdetect*)
+    printf 'lavfi.cropdetect.x=0\nlavfi.cropdetect.y=%d\nlavfi.cropdetect.w=1920\nlavfi.cropdetect.h=%d\n' \
+        "${FFMPEG_BORDER:-0}" $((1080 - 2 * ${FFMPEG_BORDER:-0}))
+    exit 0 ;;
+esac
+echo "$*" >> "$FFMPEG_ARGS"
+src=; previous=
+for arg; do [ "$previous" = -i ] && src=${arg#file:}; previous=$arg; done
+out=${previous#file:}
+seconds=9900000
+case "${src##*/}" in
+broken*) printf partial > "$out"; echo "moov atom is damaged" >&2; echo "Conversion failed!" >&2; exit 1 ;;
+hwfail*) case "$*" in *-hwaccel*) echo "hardware refuses" >&2; exit 1 ;; esac ;;
+short*) seconds=2000000 ;;
+esac
+cp "$src" "$out"
+printf 'frame=10\nfps=100.0\nout_time_us=%s\nprogress=end\n' "$seconds"
+EOF
+# ffprobe: the description in $FFPROBE_JSON, after $FFPROBE_SLEEP seconds, or
+# the duration of a finished file.
+cat > "$FFBIN/ffprobe" <<'EOF'
+#!/bin/sh
+[ -n "${FFPROBE_SLEEP:-}" ] && sleep "$FFPROBE_SLEEP"
+case "$*" in
+*" json "*) cat "$FFPROBE_JSON" ;;
+*short*.mp4) echo 2.0 ;;
+*) echo 10.0 ;;
+esac
+EOF
+chmod +x "$FFBIN"/*
+FFMPEG_ARGS="$WORK/ffmpeg.args"; export FFMPEG_ARGS
+run_ffmpeg() {
+    : > "$FFMPEG_ARGS"; reset_handbrake_log
+    (PATH="$FFBIN:$PATH"; export PATH FFPROBE_JSON; run "$@")
+}
+has_args() { grep -q -- "$1" "$FFMPEG_ARGS"; }
+# video_stream WIDTH HEIGHT RATE [MORE] : a stream as ffprobe describes it
+video_stream() {
+    printf '{"index":0,"codec_type":"video","codec_name":"h264","width":%s,"height":%s,"pix_fmt":"yuv420p","avg_frame_rate":"%s","color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709"%s}' "$1" "$2" "$3" "${4:-}"
+}
+probe_json() { echo "{\"format\":{\"duration\":\"10.0\"},\"streams\":[$1]}" > "$2"; }
+probe_json "$(video_stream 1920 1080 30/1),{\"index\":1,\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"channels\":2,\"sample_rate\":\"48000\"},{\"index\":2,\"codec_type\":\"audio\",\"codec_name\":\"pcm_s16le\",\"channels\":2,\"sample_rate\":\"48000\"}" "$WORK/plain.json"
+FFPROBE_JSON="$WORK/plain.json"
+# hb_preset [KEYS] : an x264 preset, or one with other KEYS in front (the first of a kind counts)
+hb_preset() {
+    cat > "$HOME/.config/incoming/handbrake_preset.json" <<EOF
+{"PresetList":[{${1:-}"PresetName":"T","Default":true,"VideoEncoder":"x264","VideoPreset":"fast","VideoQualityType":2,
+"VideoQualitySlider":21.5,"VideoFramerate":"auto","VideoFramerateMode":"vfr","VideoProfile":"high","VideoLevel":"4.1",
+"FileFormat":"av_mp4","Optimize":true,"ChapterMarkers":true,"MetadataPassthrough":true,"PictureCropMode":2,"PicturePAR":"auto",
+"AudioCopyMask":["copy:aac"],"AudioEncoderFallback":"av_aac","AudioTrackSelectionBehavior":"all","AudioLanguageList":["any"],
+"AudioList":[{"AudioEncoder":"copy:aac","AudioBitrate":160,"AudioMixdown":"stereo","AudioSamplerate":"auto"}]}]}
+EOF
+}
+
+echo "ffmpeg engine: follows the HandBrake preset"
+new_home ffbasic; hb_preset
+T="$WORK/ffbasic"; mkdir -p "$T/in"; echo v > "$T/in/-cl:ip.mov"
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "output written" 'cmp -s "$T/in/-cl:ip.mov" "$T/out/-cl:ip.mp4"'
+check "HandBrake not used" '[ ! -s "$WORK/handbrake.args" ]'
+check "engine shown" 'grep -qi "ffmpeg" "$WORK/stdout"'
+check "encoder, speed and quality" 'has_args "-c:v libx264 .*-preset fast .*-crf 21.5 " && has_args "-profile:v high "'
+check "key frames like HandBrake" 'has_args "-g 300 .*-keyint_min 30 "'
+check "level limits the bit rate too" 'has_args "vbv-maxrate=62500:vbv-bufsize=78125"'
+check "frames keep their times" 'has_args "-enc_time_base:v 1:90000 -fps_mode:v vfr "'
+check "aac copied, pcm encoded" 'has_args "-map 0:1 -c:a:0 copy " && has_args "-map 0:2 -c:a:1 aac "'
+check "no filters needed" '! has_args "-filter:v"'
+check "metadata, chapters and streaming order" 'has_args "-map_metadata 0 -map_chapters 0 " && has_args "+faststart"'
+check "only local files are opened" 'has_args "-protocol_whitelist file "'
+(FFMPEG_OLD=1; export FFMPEG_OLD; run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/out-old"); status=$?
+check "older ffmpeg: uses the older option" '[ $status -eq 0 ] && has_args "-vsync vfr " && ! has_args "fps_mode"'
+run_ffmpeg -i "$T/in" -o "$T/out-hb"; status=$?
+check "HandBrake stays the default" '[ $status -eq 0 ] && [ -s "$WORK/handbrake.args" ] && [ ! -s "$FFMPEG_ARGS" ]'
+run_ffmpeg -e vlc -i "$T/in" -o "$T/out-bad"; status=$?
+check "unknown engine: exit status 2" '[ $status -eq 2 ] && [ ! -e "$T/out-bad/-cl:ip.mp4" ]'
+sed 's/"video_process_toggle":true,/&"ffmpeg":{"use_ffmpeg_toggle":true},/' "$HOME/.config/incoming/preset/preset.json" > "$T/p.json"
+cp "$T/p.json" "$HOME/.config/incoming/preset/preset.json"
+run_ffmpeg -i "$T/in" -o "$T/out-toggle"; status=$?
+check "use_ffmpeg_toggle selects it" '[ $status -eq 0 ] && [ -s "$FFMPEG_ARGS" ] && [ ! -s "$WORK/handbrake.args" ]'
+run_ffmpeg -e handbrake -i "$T/in" -o "$T/out-option"; status=$?
+check "the option overrides the setting" '[ $status -eq 0 ] && [ ! -s "$FFMPEG_ARGS" ] && [ -s "$WORK/handbrake.args" ]'
+
+echo "ffmpeg engine: picture and encoder settings"
+new_home ffpicture
+T="$WORK/ffpicture"; mkdir -p "$T/in"; echo v > "$T/in/c.mov"
+hb_preset '"PictureWidth":1280,"PictureHeight":720,"VideoFramerate":"30","VideoFramerateMode":"pfr",'
+FFPROBE_JSON="$WORK/60.json"; probe_json "$(video_stream 3840 2160 60/1)" "$FFPROBE_JSON"
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o1"
+check "limits size and frame rate" 'has_args "-filter:v fps=30.000000,scale=1280:720:flags=lanczos+accurate_rnd " && has_args "-g 300 "'
+FFPROBE_JSON="$WORK/24.json"; probe_json "$(video_stream 640 480 24000/1001)" "$FFPROBE_JSON"
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o2"
+check "smaller sources are left alone" '! has_args "-filter:v"'
+FFPROBE_JSON="$WORK/plain.json"; hb_preset '"PictureCropMode":0,'
+(FFMPEG_BORDER=140; export FFMPEG_BORDER; run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o3")
+check "black borders cut off" 'has_args "-filter:v crop=1920:800:0:140 "'
+FFPROBE_JSON="$WORK/interlaced.json"
+echo '{"format":{"duration":"10"},"streams":[{"index":0,"codec_type":"video","width":720,"height":576,"pix_fmt":"yuv420p","field_order":"tt","sample_aspect_ratio":"64:45","avg_frame_rate":"25/1"}]}' > "$FFPROBE_JSON"
+hb_preset '"PictureDeinterlaceFilter":"decomb","PictureCombDetectPreset":"default",'
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o4"
+check "interlaced source deinterlaced" 'has_args "bwdif=mode=send_frame:deint=interlaced"'
+check "missing color description filled in" 'has_args "setparams=color_primaries=bt470bg:color_trc=bt709:colorspace=smpte170m"'
+FFPROBE_JSON="$WORK/plain.json"; hb_preset '"VideoEncoder":"x265_10bit","VideoQualitySlider":24,"VideoProfile":"auto","VideoLevel":"auto","VideoOptionExtra":"aq-mode=3",'
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o5"
+check "10-bit HEVC with extra options" 'has_args "-c:v libx265 -pix_fmt yuv420p10le " && has_args "x265-params [^ ]*aq-mode=3" && has_args "-tag:v hvc1"'
+hb_preset '"VideoEncoder":"svt_av1","VideoPreset":"8","VideoProfile":"auto","VideoLevel":"auto",'
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o6"
+check "AV1" 'has_args "-c:v libsvtav1 " && has_args "-preset 8 " && has_args "svtav1-params tune=0"'
+hb_preset '"VideoEncoder":"vt_h265","VideoPreset":"speed","VideoQualitySlider":55,"VideoProfile":"auto","VideoLevel":"auto",'
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o7"
+if [ "$(uname -s)" = Darwin ]; then
+    check "VideoToolbox, frames stay on the media engine" \
+        'has_args "-hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld .*-c:v hevc_videotoolbox .*-prio_speed 1 -bf 2 -g 301 "'
+    echo v > "$T/in/hwfail.mov"
+    run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o8"; status=$?
+    check "failed hardware decoding is repeated in software" '[ $status -eq 0 ] && [ -f "$T/o8/hwfail.mp4" ] && log_has "trying again in software"'
+else
+    check "VideoToolbox replaced by x265" 'has_args "-c:v libx265 .*-preset fast .*-crf 24 "'
+fi
+
+echo "ffmpeg engine: falls back to the engine that can do the job"
+new_home fffallback; FFPROBE_JSON="$WORK/plain.json"
+T="$WORK/fffallback"; mkdir -p "$T/in"; echo v > "$T/in/c.mov"
+used_handbrake() { [ -f "$1/c.mp4" ] && [ -s "$WORK/handbrake.args" ] && [ ! -s "$FFMPEG_ARGS" ]; }
+hb_preset; (FFMPEG_NO=libx264; export FFMPEG_NO; run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o1")
+check "encoder missing in ffmpeg" 'used_handbrake "$T/o1" && log_has "built without libx264"'
+hb_preset '"PictureDenoiseFilter":"nlmeans","PictureDenoisePreset":"light",'; run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o2"
+check "filter only HandBrake has" 'used_handbrake "$T/o2" && log_has "Using HandBrake instead of ffmpeg"'
+hb_preset '"VideoEncoder":"nvenc_h265",'; run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o3"
+check "encoder with no equivalent" 'used_handbrake "$T/o3"'
+hb_preset
+mkdir -p "$T/bin"; cp "$FFBIN/ffmpeg" "$FFBIN/ffprobe" "$T/bin/"
+for tool in sh cp cat; do ln -s "$(command -v $tool)" "$T/bin/$tool"; done
+: > "$FFMPEG_ARGS"
+(PATH="$T/bin"; export PATH FFPROBE_JSON; run -i "$T/in" -o "$T/o4"); status=$?
+check "ffmpeg used when HandBrake is not installed" '[ $status -eq 0 ] && [ -f "$T/o4/c.mp4" ] && [ -s "$FFMPEG_ARGS" ] && log_has "HandBrakeCLI is not installed; using ffmpeg"'
+rm "$T/bin/ffprobe"
+printf '#!/bin/sh\necho "$*" >> "%s"\ncp "$2" "$4"\n' "$WORK/handbrake.args" > "$T/bin/HandBrakeCLI"
+chmod +x "$T/bin/HandBrakeCLI"
+reset_handbrake_log; : > "$FFMPEG_ARGS"
+(PATH="$T/bin"; export PATH; run -e ffmpeg -i "$T/in" -o "$T/o5")
+check "ffprobe missing" 'used_handbrake "$T/o5" && log_has "not both installed"'
+
+echo "ffmpeg engine: failures keep the source"
+new_home fffail; hb_preset
+T="$WORK/fffail"; mkdir -p "$T/in"
+for name in broken short good; do echo "$name" > "$T/in/$name.mov"; done
+run_ffmpeg -e ffmpeg -u -i "$T/in" -o "$T/out"; status=$?
+check "non-zero exit" '[ $status -ne 0 ]'
+check "failed: source kept, no output" '[ -f "$T/in/broken.mov" ] && [ ! -e "$T/out/broken.mp4" ]'
+check "failed: reason logged" 'log_has "ffmpeg process failed: moov atom is damaged"'
+check "ended early: source and output kept" '[ -f "$T/in/short.mov" ] && [ -f "$T/out/short.mp4" ] && log_has "lasts 2.0 s but its source lasts 10.0 s"'
+check "converted: source removed" '[ ! -e "$T/in/good.mov" ] && [ -f "$T/out/good.mp4" ]'
+check "no partial files left" '[ -z "$(find "$T/out" -name ".ic-partial-*")" ]'
+FFPROBE_JSON="$WORK/novideo.json"; probe_json '{"index":0,"codec_type":"video","width":500,"height":500,"disposition":{"attached_pic":1}}' "$FFPROBE_JSON"
+run_ffmpeg -e ffmpeg -i "$T/in/broken.mov" -o "$T/out2"; status=$?
+check "no video in the file: says so" '[ $status -ne 0 ] && log_has "ffprobe finds no readable video" && [ ! -s "$FFMPEG_ARGS" ]'
+FFPROBE_JSON="$WORK/plain.json"; export FFPROBE_JSON; : > "$FFMPEG_ARGS"
+mkdir -p "$T/stop"; echo v > "$T/stop/c.mov"
+(PATH="$FFBIN:$PATH"; FFPROBE_SLEEP=2; export PATH FFPROBE_SLEEP; exec "$BIN" -e ffmpeg -u -i "$T/stop" -o "$T/out3") >/dev/null 2>&1 </dev/null &
+pid=$!; sleep 1; kill -TERM $pid; wait $pid; status=$?
+check "stopped while reading the source: exit status 143" '[ $status -eq 143 ]'
+check "stopped: nothing encoded, source kept" '[ ! -s "$FFMPEG_ARGS" ] && [ -f "$T/stop/c.mov" ]'
+
 echo "the shipped example configuration works as installed"
 HOME="$WORK/home-shipped"; export HOME
 mkdir -p "$HOME/.config/incoming"

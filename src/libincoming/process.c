@@ -1,10 +1,63 @@
 #include "common.h"
 #include "process.h"
 #include "log.h"
+#include "paths.h"
 
 volatile sig_atomic_t terminate_requested;
 volatile sig_atomic_t active_child = -1;
 volatile sig_atomic_t active_video_children[MAX_VIDEO_JOBS];
+
+void arg_list_add(ArgList *list, const char *value)
+{
+    if (list->count + 1 >= list->capacity) {
+        size_t next = list->capacity == 0 ? 64 : list->capacity * 2;
+        char **argv = realloc(list->argv, next * sizeof(*argv));
+        if (argv == NULL) {
+            perror("realloc");
+            exit(EXIT_FAILURE);
+        }
+        list->argv = argv;
+        list->capacity = next;
+    }
+    list->argv[list->count++] = duplicate_string(value);
+    list->argv[list->count] = NULL;
+}
+
+void arg_list_addf(ArgList *list, const char *format, ...)
+{
+    va_list args;
+    char *value;
+    int length;
+
+    va_start(args, format);
+    length = vsnprintf(NULL, 0, format, args);
+    va_end(args);
+    value = length < 0 ? NULL : malloc((size_t)length + 1);
+    if (value == NULL) {
+        perror("malloc");
+        exit(EXIT_FAILURE);
+    }
+    va_start(args, format);
+    vsnprintf(value, (size_t)length + 1, format, args);
+    va_end(args);
+    arg_list_add(list, value);
+    free(value);
+}
+
+/* Add every entry of a NULL-terminated array. */
+void arg_list_add_all(ArgList *list, const char *const values[])
+{
+    size_t i;
+    for (i = 0; values[i] != NULL; i++) arg_list_add(list, values[i]);
+}
+
+void arg_list_free(ArgList *list)
+{
+    size_t i;
+    for (i = 0; i < list->count; i++) free(list->argv[i]);
+    free(list->argv);
+    memset(list, 0, sizeof(*list));
+}
 
 static void handle_termination_signal(int signal_number)
 {
@@ -33,6 +86,23 @@ int install_signal_handlers(void)
     return 0;
 }
 
+/*
+ * fork() for a child that runs another program. A signal that arrives before
+ * exec would only set the child's copy of terminate_requested and be lost
+ * with it, so the program would run to its end; the child stops instead.
+ */
+pid_t fork_program(void)
+{
+    pid_t child = fork();
+
+    if (child == 0) {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        if (terminate_requested) _exit(128 + terminate_requested);
+    }
+    return child;
+}
+
 /* Child processes must never wait for keyboard input (e.g. unzip's overwrite prompt). */
 void redirect_stdin_to_null(void)
 {
@@ -46,7 +116,7 @@ void redirect_stdin_to_null(void)
 
 int run_process(char *const argv[])
 {
-    pid_t child = fork();
+    pid_t child = fork_program();
     int status;
     if (child < 0) return -1;
     if (child == 0) {
@@ -95,7 +165,7 @@ int run_capture(char *const argv[], char *out, size_t out_size)
 
     out[0] = '\0';
     if (pipe(pipe_fds) != 0) return -1;
-    child = fork();
+    child = fork_program();
     if (child < 0) {
         close(pipe_fds[0]);
         close(pipe_fds[1]);

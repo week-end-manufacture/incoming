@@ -17,6 +17,7 @@ typedef struct JsonValue {
 } JsonValue;
 
 void json_free(JsonValue *value);
+JsonValue *json_parse(const char *text, char *error, size_t error_size);
 const JsonValue *json_find(const JsonValue *node, const char *key);
 const JsonValue *json_find_object(const JsonValue *root, const char *object_key);
 int read_json_file(const char *path, JsonValue **root);

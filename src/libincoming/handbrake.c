@@ -1,6 +1,7 @@
 #include "common.h"
 #include "handbrake.h"
 #include "config.h"
+#include "hbpreset.h"
 #include "json.h"
 
 #if !defined(__APPLE__)
@@ -18,13 +19,30 @@ const char *software_encoder_for(const char *encoder)
 }
 #endif
 
-/* argv must hold at least HANDBRAKE_ARGC entries. */
-void build_handbrake_argv(const Config *config, const char *source,
-                          const char *temporary_path, char **argv)
+/* The constant quality that replaces a VideoToolbox one, which has another scale. */
+double software_quality(const char *encoder)
 {
-    argv[0] = "HandBrakeCLI"; argv[1] = "-i"; argv[2] = (char *)source;
-    argv[3] = "-o"; argv[4] = (char *)temporary_path; argv[5] = "--preset-import-file";
-    argv[6] = (char *)config->handbrake_preset; argv[7] = NULL;
+    return strncmp(encoder, "x264", 4) == 0 ? 22 : 24;
+}
+
+void build_handbrake_command(ArgList *command, const Config *config,
+                             const char *source, const char *output)
+{
+    arg_list_add(command, "HandBrakeCLI");
+    arg_list_add(command, "-i");
+    arg_list_add(command, source);
+    arg_list_add(command, "-o");
+    arg_list_add(command, output);
+    arg_list_add(command, "--preset-import-file");
+    arg_list_add(command, config->handbrake_preset);
+    if (config->handbrake_preset_name[0] != '\0') {
+        /*
+         * HandBrakeCLI uses an imported preset by itself only when it is marked
+         * as the default one; otherwise it converts with its built-in preset.
+         */
+        arg_list_add(command, "--preset");
+        arg_list_add(command, config->handbrake_preset_name);
+    }
 #if defined(__APPLE__)
     /*
      * HandBrakeCLI resets the preset's VideoHWDecode to software decoding
@@ -32,26 +50,45 @@ void build_handbrake_argv(const Config *config, const char *source,
      * media engine. Sources VideoToolbox cannot decode fall back to software.
      */
     if (config->handbrake_hw_decode) {
-        argv[7] = "--enable-hw-decoding"; argv[8] = "videotoolbox"; argv[9] = NULL;
+        arg_list_add(command, "--enable-hw-decoding");
+        arg_list_add(command, "videotoolbox");
     }
 #else
     if (config->encoder_fallback != NULL) {
-        /* The preset's quality is on VideoToolbox's 0-100 scale, so set x264/x265's own. */
-        argv[7] = "--encoder"; argv[8] = (char *)config->encoder_fallback;
-        argv[9] = "--encoder-preset"; argv[10] = "fast";
-        argv[11] = "--quality"; argv[12] = strcmp(config->encoder_fallback, "x264") == 0 ? "22" : "24";
-        argv[13] = NULL;
+        arg_list_add(command, "--encoder");
+        arg_list_add(command, config->encoder_fallback);
+        arg_list_add(command, "--encoder-preset");
+        arg_list_add(command, SOFTWARE_SPEED);
+        arg_list_add(command, "--quality");
+        arg_list_addf(command, "%g", software_quality(config->encoder_fallback));
     }
 #endif
 }
 
-/* The HandBrake preset's VideoEncoder, e.g. "vt_h265". */
-void read_handbrake_encoder(const Config *config, char *encoder, size_t encoder_size)
+/* Fill in handbrake_encoder, handbrake_preset_name and encoder_fallback from the preset file. */
+void read_handbrake_choice(Config *config)
 {
-    JsonValue *preset = NULL;
-    encoder[0] = '\0';
-    if (config->handbrake_preset[0] == '\0') return;
-    if (read_json_file(config->handbrake_preset, &preset) != 0) return;
-    if (setting_string(preset, "VideoEncoder", encoder, encoder_size) != 0) encoder[0] = '\0';
-    json_free(preset);
+    JsonValue *root = NULL;
+    const JsonValue *preset;
+    const JsonValue *is_default;
+
+    config->handbrake_encoder[0] = '\0';
+    config->handbrake_preset_name[0] = '\0';
+    if (config->handbrake_preset[0] == '\0' || access(config->handbrake_preset, R_OK) != 0) return;
+    if (read_json_file(config->handbrake_preset, &root) != 0) return;
+    preset = find_handbrake_preset(root);
+    is_default = json_find(preset, "Default");
+    if (setting_string(preset, "VideoEncoder", config->handbrake_encoder,
+                       sizeof(config->handbrake_encoder)) != 0) {
+        config->handbrake_encoder[0] = '\0';
+    }
+    if ((is_default == NULL || is_default->type != JSON_BOOL || !is_default->boolean) &&
+        setting_string(preset, "PresetName", config->handbrake_preset_name,
+                       sizeof(config->handbrake_preset_name)) != 0) {
+        config->handbrake_preset_name[0] = '\0';
+    }
+    json_free(root);
+#if !defined(__APPLE__)
+    config->encoder_fallback = software_encoder_for(config->handbrake_encoder);
+#endif
 }

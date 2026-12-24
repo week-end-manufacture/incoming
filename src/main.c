@@ -32,15 +32,159 @@ static void print_usage(void)
     puts("  -u, --unlink              Delete processed source files");
     puts("  -n, --dry-run             Show what would happen; change nothing");
     puts("  -j, --video_jobs N|auto   Videos converted at once (default: preset)");
+    puts("  -e, --video_engine NAME   handbrake or ffmpeg (default: preset, else handbrake)");
     puts("  -J, --image_jobs N|auto   Images converted at once (default: preset, else auto)");
     puts("  -v, --version             Show version");
     puts("  -h, --help                Show this help");
     printf("\nMade by %s - %s\n", INCOMING_VENDOR, INCOMING_HOMEPAGE);
 }
 
+static size_t count_kind(const ItemList *list, Kind kind)
+{
+    size_t count = 0;
+    size_t i;
+    for (i = 0; i < list->count; i++) {
+        if (list->items[i].kind == kind) count++;
+    }
+    return count;
+}
+
+static void create_dummy(Item *item)
+{
+    if (item->state == STATE_INCOMING && mkdir_p(item->dst_dir) == 0 &&
+        write_dummy_file(item->dst_path) == 0) {
+        item->state = STATE_DUMMY;
+    }
+}
+
+/* How long an item took, kept for the report once it has an output. */
+static void record_processing_time(Item *item, const struct timespec *started_at)
+{
+    struct timespec completed_at;
+    if (item->outgoing_completed && get_monotonic_time(&completed_at) == 0) {
+        item->processing_seconds = elapsed_seconds(started_at, &completed_at);
+    }
+}
+
+/* Convert every image. Returns the number of failures, like the next two. */
+static size_t convert_images(ItemList *list, Config *config, int dummy, int unlink_sources)
+{
+    size_t image_count = count_kind(list, KIND_IMAGE);
+    size_t done = 0;
+    size_t failures = 0;
+    size_t i;
+    struct timespec started_at = {0};
+    char reason[128];
+    int jobs = decide_image_jobs(config, image_count, reason, sizeof(reason));
+
+    get_monotonic_time(&started_at);
+    if (dummy || !config->image_enabled) jobs = 1;
+    if (image_count > 0) log_message("INFO", "Image jobs: %d (%s)", jobs, reason);
+    if (jobs > 1 && !terminate_requested) {
+        config->image_single_thread = 1;
+        failures += run_image_pool(list, config, jobs, image_count, unlink_sources);
+        config->image_single_thread = 0;
+    }
+    for (i = 0; i < list->count && !terminate_requested && jobs == 1; i++) {
+        Item *item = &list->items[i];
+        struct timespec item_started_at = {0};
+
+        if (item->kind != KIND_IMAGE) continue;
+        get_monotonic_time(&item_started_at);
+        if (dummy) create_dummy(item);
+        else if (process_image(item, config) != 0) failures++;
+        record_processing_time(item, &item_started_at);
+        print_progressbar(++done, image_count);
+        if (unlink_source_if_requested(item, unlink_sources) != 0) failures++;
+    }
+    print_job_done(&started_at);
+    return failures;
+}
+
+/* Copy one file that needs no conversion, or move it when its source is to go. */
+static int copy_item(Item *item, int unlink_sources)
+{
+    char output_path[MAX_PATH_LEN];
+    struct stat info;
+
+    if (mkdir_p(item->dst_dir) != 0) {
+        log_message("ERROR", "Unable to create destination directory '%s': %s",
+                    item->dst_dir, strerror(errno));
+        return -1;
+    }
+    if (reserve_output_path(item->dst_path, output_path, sizeof(output_path)) != 0) {
+        log_message("ERROR", "Output path is too long for '%s'", item->src_path);
+        return -1;
+    }
+    if (unlink_sources && move_file(item->src_path, output_path) == 0 &&
+        lstat(output_path, &info) == 0) {
+        /* Same volume: moved in place of copy + delete; nothing left to unlink. */
+        mark_outgoing(item, output_path, info.st_size);
+        item->state = STATE_DELETED;
+        printf("✓ Moved: %s\n", item->src_path);
+        fflush(stdout);
+        log_message("INFO", "Moved source file '%s' to '%s'", item->src_path, output_path);
+        return 0;
+    }
+    if (copy_file(item->src_path, output_path) != 0 ||
+        require_regular_file(output_path, "copied output", &info) != 0) return -1;
+    mark_outgoing(item, output_path, info.st_size);
+    return 0;
+}
+
+/* Copy everything that is no image or video. Archives still "incoming" were not extracted. */
+static size_t copy_other_files(ItemList *list, int dummy, int unlink_sources)
+{
+    size_t failures = 0;
+    size_t i;
+
+    for (i = 0; i < list->count && !terminate_requested; i++) {
+        Item *item = &list->items[i];
+        struct timespec started_at = {0};
+
+        if (item->kind == KIND_IMAGE || item->kind == KIND_VIDEO || item->state != STATE_INCOMING) continue;
+        get_monotonic_time(&started_at);
+        if (dummy) create_dummy(item);
+        else if (copy_item(item, unlink_sources) != 0) failures++;
+        record_processing_time(item, &started_at);
+        if (unlink_source_if_requested(item, unlink_sources) != 0) failures++;
+    }
+    return failures;
+}
+
+static size_t convert_videos(ItemList *list, const VideoEngine *engine, int dummy, int unlink_sources)
+{
+    const Config *config = engine->config;
+    size_t video_count = count_kind(list, KIND_VIDEO);
+    size_t i;
+    char reason[256];
+    int jobs = decide_video_jobs(engine, video_count, reason, sizeof(reason));
+
+    if (dummy || !config->video_enabled) jobs = 1;
+    printf("Video Process (total: %zu, jobs: %d)\n", video_count, jobs);
+    log_message("INFO", "Video jobs: %d (%s)", jobs, reason);
+    if (video_count == 0) return 0;
+    if (dummy) {
+        for (i = 0; i < list->count && !terminate_requested; i++) {
+            if (list->items[i].kind == KIND_VIDEO) create_dummy(&list->items[i]);
+        }
+        return 0;
+    }
+    if (config->encoder_fallback != NULL) {
+        log_message("WARNING", "The HandBrake preset's encoder works only on macOS; using %s "
+                    "(set VideoEncoder in %s to choose another)",
+                    config->encoder_fallback, config->handbrake_preset);
+    }
+    if (config->video_enabled && !engine->use_ffmpeg && !program_on_path("HandBrakeCLI")) {
+        log_message("ERROR", "HandBrakeCLI is not installed, so videos cannot be converted");
+    }
+    return run_video_pool(list, engine, jobs, video_count, unlink_sources);
+}
+
 int main(int argc, char **argv)
 {
     Config config;
+    VideoEngine engine;
     ItemList list = {0};
     int dummy = 0;
     int unlink_sources = 0;
@@ -49,6 +193,7 @@ int main(int argc, char **argv)
     const char *user_preset = NULL;
     const char *video_jobs_option = NULL;
     const char *image_jobs_option = NULL;
+    const char *video_engine_option = NULL;
     int i;
     struct stat source_info;
     char log_dir[MAX_PATH_LEN];
@@ -138,6 +283,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--settings") == 0) open_settings = 1;
         else if ((strcmp(argv[i], "-j") == 0 || strcmp(argv[i], "--video_jobs") == 0) && i + 1 < argc) video_jobs_option = argv[++i];
         else if ((strcmp(argv[i], "-J") == 0 || strcmp(argv[i], "--image_jobs") == 0) && i + 1 < argc) image_jobs_option = argv[++i];
+        else if ((strcmp(argv[i], "-e") == 0 || strcmp(argv[i], "--video_engine") == 0) && i + 1 < argc) video_engine_option = argv[++i];
         else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) { return 0; }
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { return 0; }
         else { print_usage(); return 2; }
@@ -283,7 +429,14 @@ int main(int argc, char **argv)
             config.image_jobs = (int)requested;
         }
     }
-    config.use_handbrake = 1;
+    if (video_engine_option != NULL) {
+        if (strcmp(video_engine_option, "handbrake") != 0 && strcmp(video_engine_option, "ffmpeg") != 0) {
+            log_message("ERROR", "--video_engine must be handbrake or ffmpeg");
+            fclose(log_file);
+            return 2;
+        }
+        config.use_ffmpeg = strcmp(video_engine_option, "ffmpeg") == 0;
+    }
     if (config.handbrake_preset[0] != '/' && config.handbrake_preset[0] != '\0') {
         char preset_path[MAX_PATH_LEN];
         if (snprintf(preset_path, sizeof(preset_path), "%s/%s", home,
@@ -294,15 +447,9 @@ int main(int argc, char **argv)
         }
         snprintf(config.handbrake_preset, sizeof(config.handbrake_preset), "%s", preset_path);
     }
-#if !defined(__APPLE__)
-    if (config.video_enabled && !dummy && config.handbrake_preset[0] != '\0' &&
-        access(config.handbrake_preset, R_OK) == 0) {
-        char encoder[64];
-        read_handbrake_encoder(&config, encoder, sizeof(encoder));
-        config.encoder_fallback = software_encoder_for(encoder);
-    }
-#endif
-    print_process_start(&config, log_path);
+    if (config.video_enabled && !dummy) read_handbrake_choice(&config);
+    select_video_engine(&engine, &config);
+    print_process_start(&engine, log_path);
     if (S_ISREG(source_info.st_mode)) {
         const char *slash = strrchr(config.src_dir, '/');
         if (slash == NULL) {
@@ -325,154 +472,13 @@ int main(int argc, char **argv)
         print_plan(&list, &config, unlink_sources);
         free_items(&list);
         path_set_free(&reserved_outputs);
+        free_video_engine(&engine);
         fclose(log_file);
         return failures > 0 ? EXIT_FAILURE : EXIT_SUCCESS;
     }
-    {
-        size_t image_count = 0;
-        size_t image_index = 0;
-        struct timespec image_started_at;
-
-        if (get_monotonic_time(&image_started_at) != 0) {
-            free_items(&list);
-            if (log_file != NULL) fclose(log_file);
-            return EXIT_FAILURE;
-        }
-        int image_jobs;
-        char image_jobs_reason[128];
-
-        for (i = 0; (size_t)i < list.count && !terminate_requested; i++) {
-            if (list.items[i].kind == KIND_IMAGE) image_count++;
-        }
-        image_jobs = decide_image_jobs(&config, image_count, image_jobs_reason, sizeof(image_jobs_reason));
-        if (dummy || !config.image_enabled) image_jobs = 1;
-        if (image_count > 0) log_message("INFO", "Image jobs: %d (%s)", image_jobs, image_jobs_reason);
-        if (image_jobs > 1 && !terminate_requested) {
-            config.image_single_thread = 1;
-            failures += run_image_pool(&list, &config, image_jobs, image_count, unlink_sources);
-            config.image_single_thread = 0;
-        }
-        for (i = 0; (size_t)i < list.count && !terminate_requested && image_jobs == 1; i++) {
-            Item *item = &list.items[i];
-            struct timespec item_started_at;
-            struct timespec item_completed_at;
-            if (item->kind != KIND_IMAGE) continue;
-            if (get_monotonic_time(&item_started_at) != 0) {
-                free_items(&list);
-                if (log_file != NULL) fclose(log_file);
-                return EXIT_FAILURE;
-            }
-            if (dummy && item->state == STATE_INCOMING) {
-                if (mkdir_p(item->dst_dir) == 0 &&
-                    write_dummy_file(item->dst_path) == 0) {
-                    item->state = STATE_DUMMY;
-                }
-            } else if (process_image(item, &config) != 0) {
-                failures++;
-            }
-            if (item->outgoing_completed) {
-                if (get_monotonic_time(&item_completed_at) != 0) {
-                    free_items(&list);
-                    if (log_file != NULL) fclose(log_file);
-                    return EXIT_FAILURE;
-                }
-                item->processing_seconds = elapsed_seconds(&item_started_at, &item_completed_at);
-            }
-            image_index++;
-            print_progressbar(image_index, image_count);
-            if (unlink_source_if_requested(item, unlink_sources) != 0) failures++;
-        }
-        if (print_job_done(&image_started_at) != 0) {
-            free_items(&list);
-            if (log_file != NULL) fclose(log_file);
-            return EXIT_FAILURE;
-        }
-    }
-    {
-        size_t video_count = 0;
-        size_t video_index = 0;
-        int video_jobs;
-        char jobs_reason[256];
-
-        for (i = 0; (size_t)i < list.count && !terminate_requested; i++) {
-            if (list.items[i].kind == KIND_VIDEO) video_count++;
-        }
-        video_jobs = decide_video_jobs(&config, video_count, jobs_reason, sizeof(jobs_reason));
-        if (dummy || !config.video_enabled || !config.use_handbrake) video_jobs = 1;
-        printf("Video Process (total: %zu, jobs: %d)\n", video_count, video_jobs);
-        log_message("INFO", "Video jobs: %d (%s)", video_jobs, jobs_reason);
-        if (video_count > 0 && config.encoder_fallback != NULL) {
-            log_message("WARNING", "The HandBrake preset's encoder works only on macOS; using %s "
-                        "(set VideoEncoder in %s to choose another)",
-                        config.encoder_fallback, config.handbrake_preset);
-        }
-        if (video_count > 0 && config.video_enabled && !dummy && !program_on_path("HandBrakeCLI")) {
-            log_message("ERROR", "HandBrakeCLI is not installed, so videos cannot be converted");
-        }
-        for (i = 0; (size_t)i < list.count && !terminate_requested; i++) {
-            Item *item = &list.items[i];
-            struct timespec item_started_at;
-            struct timespec item_completed_at;
-            if (item->kind == KIND_IMAGE) continue;
-            if (get_monotonic_time(&item_started_at) != 0) {
-                free_items(&list);
-                if (log_file != NULL) fclose(log_file);
-                return EXIT_FAILURE;
-            }
-            if (dummy && item->state == STATE_INCOMING) {
-                if (mkdir_p(item->dst_dir) == 0 &&
-                    write_dummy_file(item->dst_path) == 0) {
-                    item->state = STATE_DUMMY;
-                }
-            } else if (item->kind == KIND_VIDEO && video_jobs > 1) {
-                continue; /* converted together below */
-            } else if (item->kind == KIND_VIDEO) {
-                video_index++;
-                printf("\n[%zu/%zu] Encoding: %s\n", video_index, video_count, item->name);
-                fflush(stdout);
-                if (process_video(item, &config) != 0) failures++;
-            } else if (item->kind == KIND_ARCHIVE && item->state == STATE_UNZIPPED) {
-                /* Already extracted while building the list. */
-            } else if (item->state == STATE_INCOMING) {
-                /* Other files, and archives that were not extracted, are copied as they are. */
-                char output_path[MAX_PATH_LEN];
-                struct stat info;
-                if (mkdir_p(item->dst_dir) != 0) {
-                    log_message("ERROR", "Unable to create destination directory '%s': %s",
-                                item->dst_dir, strerror(errno));
-                    failures++;
-                } else if (reserve_output_path(item->dst_path, output_path, sizeof(output_path)) != 0) {
-                    log_message("ERROR", "Output path is too long for '%s'", item->src_path);
-                    failures++;
-                } else if (unlink_sources && move_file(item->src_path, output_path) == 0 &&
-                           lstat(output_path, &info) == 0) {
-                    /* Same volume: moved in place of copy + delete; nothing left to unlink. */
-                    mark_outgoing(item, output_path, info.st_size);
-                    item->state = STATE_DELETED;
-                    printf("✓ Moved: %s\n", item->src_path);
-                    fflush(stdout);
-                    log_message("INFO", "Moved source file '%s' to '%s'", item->src_path, output_path);
-                } else if (copy_file(item->src_path, output_path) == 0 &&
-                           require_regular_file(output_path, "copied output", &info) == 0) {
-                    mark_outgoing(item, output_path, info.st_size);
-                } else {
-                    failures++;
-                }
-            }
-            if (item->outgoing_completed) {
-                if (get_monotonic_time(&item_completed_at) != 0) {
-                    free_items(&list);
-                    if (log_file != NULL) fclose(log_file);
-                    return EXIT_FAILURE;
-                }
-                item->processing_seconds = elapsed_seconds(&item_started_at, &item_completed_at);
-            }
-            if (unlink_source_if_requested(item, unlink_sources) != 0) failures++;
-        }
-        if (video_jobs > 1 && !terminate_requested) {
-            failures += run_video_pool(&list, &config, video_jobs, video_count, unlink_sources);
-        }
-    }
+    failures += convert_images(&list, &config, dummy, unlink_sources);
+    failures += copy_other_files(&list, dummy, unlink_sources);
+    failures += convert_videos(&list, &engine, dummy, unlink_sources);
     {
         size_t outgoing_count = 0;
 
@@ -510,6 +516,7 @@ int main(int argc, char **argv)
     }
     free_items(&list);
     path_set_free(&reserved_outputs);
+    free_video_engine(&engine);
     if (failures > 0) {
         log_message("ERROR", "%zu file(s) failed; see the log for details", failures);
     }

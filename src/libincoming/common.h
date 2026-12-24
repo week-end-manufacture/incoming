@@ -44,7 +44,6 @@
 
 #define MAX_PATH_LEN 4096
 #define MAX_VIDEO_JOBS 16
-#define HANDBRAKE_ARGC 14
 #define MAX_ARCHIVE_DEPTH 3
 
 typedef enum { KIND_VIDEO, KIND_IMAGE, KIND_ARCHIVE, KIND_OTHER } Kind;
@@ -89,8 +88,10 @@ typedef struct {
     int output_quality;
     int remove_all_exif;
     int remove_gps_exif;
-    int use_handbrake;
+    int use_ffmpeg;      /* video_process.ffmpeg.use_ffmpeg_toggle or --video_engine */
     int handbrake_hw_decode;
+    char handbrake_encoder[64];      /* the preset's VideoEncoder, e.g. "vt_h265" */
+    char handbrake_preset_name[256]; /* set when HandBrakeCLI must be told which preset to use */
     const char *encoder_fallback; /* software encoder used instead of VideoToolbox, or NULL */
     char video_parallel_mode[16];
     int video_jobs;

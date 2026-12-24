@@ -3,8 +3,9 @@
 #define INCOMING_REPORT_H
 
 #include "common.h"
+#include "video.h"
 
-void print_process_start(const Config *config, const char *log_path);
+void print_process_start(const VideoEngine *engine, const char *log_path);
 void print_plan(const ItemList *list, const Config *config, int unlink_sources);
 void print_result(off_t incoming, off_t outgoing);
 int write_report(const char *log_dir, const ItemList *list,

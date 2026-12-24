@@ -20,8 +20,10 @@ int print_job_done(const struct timespec *started_at)
     return 0;
 }
 
-void print_process_start(const Config *config, const char *log_path)
+void print_process_start(const VideoEngine *engine, const char *log_path)
 {
+    const Config *config = engine->config;
+
     printf("\nProcess start"
            "\n- incoming:  [%s]"
            "\n- outgoing:  [%s]"
@@ -32,14 +34,14 @@ void print_process_start(const Config *config, const char *log_path)
            "\n\t\t==> %s (with ImageMagick quality = %d)"
            "\n\t- video process: %s"
            "\n\t\t%s"
-           "\n\t\t==> %s (with incoming and preset [%s])"
+           "\n\t\t==> %s (with %s and preset [%s])"
            "\n\t- archive process: %s"
            "\n\t\t.zip,.rar,.7z ==> %s\n\n",
            config->src_dir, config->dst_dir, log_path, config->default_preset,
            config->image_enabled ? "True" : "False", config->image_ext,
            config->output_image_ext, config->output_quality,
            config->video_enabled ? "True" : "False", config->video_ext,
-           config->output_video_ext, config->handbrake_preset,
+           config->output_video_ext, video_engine_name(engine), config->handbrake_preset,
            config->archive_enabled ? "True" : "False",
            config->archive_enabled ? "extracted to <name>_<type>" : "copied as they are");
 }

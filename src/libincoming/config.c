@@ -144,6 +144,7 @@ int apply_preset_file(Config *config, const char *path)
     setting_string(preset, "output_video_ext", config->output_video_ext, sizeof(config->output_video_ext));
     setting_string(preset, "HandBrake_presets_path", config->handbrake_preset, sizeof(config->handbrake_preset));
     config->handbrake_hw_decode = setting_bool(preset, "HandBrake_hw_decoding", config->handbrake_hw_decode);
+    config->use_ffmpeg = setting_bool(preset, "use_ffmpeg_toggle", config->use_ffmpeg);
     apply_parallel_settings(config, preset);
     json_free(preset);
     return 0;

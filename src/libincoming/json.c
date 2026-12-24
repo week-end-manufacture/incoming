@@ -312,7 +312,7 @@ static JsonValue *json_parse_value(JsonParser *parser, int depth)
  * Parse text as one JSON value. On failure returns NULL and describes the
  * problem, with its line and column, in error.
  */
-static JsonValue *json_parse(const char *text, char *error, size_t error_size)
+JsonValue *json_parse(const char *text, char *error, size_t error_size)
 {
     JsonParser parser;
     JsonValue *root;

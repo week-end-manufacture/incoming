@@ -61,7 +61,8 @@ Notes on speed and hardware:
   The decoder is chosen from the file extension, never from the file's
   content, so a `.jpg` that is really SVG, PostScript or PDF is rejected, and
   memory, size and time limits stop oversized or crafted images
-- Convert videos with HandBrakeCLI and a HandBrake preset
+- Convert videos with HandBrakeCLI, or with ffmpeg, from the same HandBrake
+  preset
 - Extract ZIP, RAR, and 7z archives
 - Copy files with unknown extensions without conversion
 - Configure output extensions and image quality
@@ -91,7 +92,8 @@ The default video extensions are:
 `.wmv`, `.m4v`, `.mpg`, `.mts`, `.m2ts`, `.vob`, `.evo`
 
 Videos are converted to `.mp4` by default and encoded according to the
-configured HandBrake preset.
+configured HandBrake preset. HandBrakeCLI does this by default; see
+[Video Engine](#video-engine) for ffmpeg.
 
 ### Archives
 
@@ -349,16 +351,14 @@ The C implementation reads these preset keys:
 | `video_process.output_video_ext` | string | `.mp4` | Video output extension |
 | `remove_all_exif_data` | boolean | `false` | Remove EXIF, XMP, IPTC and comments; the colour (ICC) profile is kept |
 | `remove_only_gps_exif_data` | boolean | `false` | Remove only location (GPS) data with `exiftool`; without `exiftool`, all EXIF is removed instead |
-| `HandBrake_presets_path` | string | none | HandBrake preset JSON path |
-| `video_process.HandBrake_hw_decoding` | boolean | `true` | On macOS, pass `--enable-hw-decoding videotoolbox` to HandBrakeCLI |
+| `HandBrake_presets_path` | string | none | HandBrake preset JSON path; used by both video engines |
+| `video_process.ffmpeg.use_ffmpeg_toggle` | boolean | `false` | Convert videos with ffmpeg instead of HandBrakeCLI |
+| `video_process.HandBrake_hw_decoding` | boolean | `true` | On macOS, decode on the media engine (VideoToolbox) |
 | `video_process.parallel_encoding.mode` | string | `auto` | `auto`, `fixed` or `off`; see Concurrent Video Encoding |
 | `video_process.parallel_encoding.jobs` | integer | `2` | Videos converted at once in `fixed` mode (1-16) |
 | `video_process.parallel_encoding.encode_engines` | integer | `0` | Hardware encode engines; `0` detects them |
 | `video_process.parallel_encoding.jobs_per_engine` | integer | `3` | Jobs per encode engine in `auto` mode |
 | `video_process.parallel_encoding.max_jobs` | integer | `8` | Upper limit in every mode |
-
-The `output_ext` inside `video_process.ffmpeg` is an ffmpeg-specific setting
-and is not used as the image output extension.
 
 If the HandBrake preset path is relative, `$HOME` is prepended. An example
 preset is included at:
@@ -366,6 +366,11 @@ preset is included at:
 ```text
 src/config/handbrake_preset.json
 ```
+
+A preset exported from HandBrake works as it is. When the file holds several
+presets, the one marked as default is used, or else the first. Give a preset
+of your own a name that none of HandBrake's built-in presets has, because
+HandBrakeCLI looks presets up by name.
 
 HandBrakeCLI ignores the preset's `VideoHWDecode` value and decodes in software
 unless `--enable-hw-decoding` is given, so incoming passes it on macOS (13 or
@@ -383,9 +388,41 @@ The example HandBrake preset uses the VideoToolbox `speed` encoder preset,
 passes AAC audio through unchanged (other audio is encoded with Apple AAC), and
 turns automatic cropping off.
 
+### Video Engine
+
+HandBrakeCLI converts videos unless `use_ffmpeg_toggle` is `true` or the run is
+started with `-e ffmpeg`. `-e handbrake` and `-e ffmpeg` override the preset
+for one run.
+
+There is nothing else to set up for ffmpeg: it follows the same HandBrake
+preset, so switching engines keeps the result. These settings are translated:
+
+- the encoders `vt_h264`, `vt_h265`, `x264`, `x265`, `svt_av1` and their 10-bit
+  (and 12-bit) versions, with speed, quality or bit rate, tune, profile, level
+  and extra options, and HandBrake's key frame distance
+- constant, peak and variable frame rate, size limits, pixel shape, automatic,
+  loose and custom cropping, and deinterlacing of interlaced sources
+- audio track selection by language, copying, encoding, mixdown and bit rate
+- subtitle tracks, chapters, metadata, colors, MP4 or MKV, and `Optimize`
+
+incoming uses the other engine, and says so in the log, when the chosen one
+cannot do the work:
+
+- HandBrakeCLI, when `ffmpeg` or `ffprobe` is not installed, when ffmpeg was
+  built without the preset's encoder, or when the preset uses something only
+  HandBrake has: noise reduction, sharpening, deblocking, detelecine, rotation,
+  padding, burned-in subtitles, grayscale, upscaling, WebM, two-pass encoding, or
+  an encoder that is not listed above (such as NVENC or QSV)
+- ffmpeg, when HandBrakeCLI is not installed
+
+The ffmpeg command of every video is written to the log. A video that the media
+engine fails to decode is converted again with software decoding. ffmpeg 4.4 or
+later is needed; the VideoToolbox `speed` encoder preset needs 6.0 or later, and
+libx265 keeps the brightness data of HDR10 videos only in recent versions.
+
 ### Concurrent Video Encoding
 
-Several HandBrake jobs can run at once. A single HandBrake job does not keep a
+Several video jobs can run at once. A single HandBrake job does not keep a
 hardware encoder busy all the time (demuxing, audio, filters and file I/O run
 on the CPU between frames), so more jobs fill those gaps. Measured on an
 Apple M4 Pro (one encode engine) with nine 1080p/4K clips: 2 jobs were 1.3x
@@ -447,6 +484,7 @@ incoming [options]
 | `-n`, `--dry-run` | Show what each file would become, changing nothing |
 | `-j N`, `--video_jobs N` | Convert up to `N` videos at once (`auto` uses the preset rules) |
 | `-J N`, `--image_jobs N` | Convert up to `N` images at once (`auto`: one per performance core) |
+| `-e NAME`, `--video_engine NAME` | Convert videos with `handbrake` or `ffmpeg` |
 | `-v`, `--version` | Print the version |
 | `-h`, `--help` | Print help |
 
@@ -543,7 +581,7 @@ Only the specified file is processed.
 3. Extract archives found in the input.
 4. Recursively scan the input directory, if the input is a directory. If the
    output directory is inside the input directory, it is skipped.
-5. Process images first, followed by videos and other files.
+5. Process images first, followed by other files and then videos.
 6. Print a summary of incoming and outgoing sizes.
 
 If the input and output directories are the same, the program uses a directory
@@ -585,7 +623,8 @@ Exit status:
 
 - `0`: every file was processed.
 - `1`: at least one file failed, or the input or output path was invalid.
-- `2`: unknown command-line option, an invalid job count, or no input path.
+- `2`: unknown command-line option, an invalid job count or video engine, or no
+  input path.
 - `128 + signal`: stopped by `SIGINT` or `SIGTERM`.
 
 ## Development
@@ -598,8 +637,28 @@ make test
 make clean
 ```
 
-`make test` runs `tests/run_tests.sh`, which replaces ImageMagick, HandBrake
-and 7z with small fake programs, so only `unzip` and `zip` are needed. GitHub
+The program is a small command line, `src/main.c`, on top of a static library
+built from `src/libincoming/`. Each module has a header that says what it
+offers:
+
+| Module | Does |
+| --- | --- |
+| `config`, `json` | Read the settings and presets |
+| `items`, `archive` | Find the input files and extract archives |
+| `image` | Convert images with ImageMagick |
+| `video` | Choose the engine, run the video jobs, show progress |
+| `handbrake`, `ffmpeg` | Build each engine's command line |
+| `hbpreset` | Read a HandBrake preset into `EncodeSettings` |
+| `process`, `system` | Start programs, handle signals, detect hardware |
+| `files`, `paths` | Copy, move and name files safely |
+| `log`, `report`, `banner` | Output |
+
+A new `.c` file in `src/libincoming/` is compiled without changes to the
+makefile. To add a video encoder to the ffmpeg engine, start with
+`ffmpeg_video_encoder()` in `ffmpeg.c`.
+
+`make test` runs `tests/run_tests.sh`, which replaces ImageMagick, HandBrake,
+ffmpeg and 7z with small fake programs, so only `unzip` and `zip` are needed. GitHub
 Actions builds with `-Werror` and runs the tests on Linux and macOS, and runs
 them again on Linux under AddressSanitizer (with leak checks) and
 UndefinedBehaviorSanitizer; any sanitizer report fails the build. Actions are
@@ -639,9 +698,6 @@ make CC=clang CFLAGS="-std=c11 -O0 -g -Wall -Wextra -Wpedantic"
   decoded). An invalid file stops the run with the line and column of the
   problem. A key is looked up anywhere in its file, so keep key names unique.
 - Paths are limited to 4096 bytes.
-- The video encoder is currently fixed to HandBrakeCLI in the C implementation.
-- `ffmpeg` settings remain in the example preset, but are not used by the
-  current C video-processing path.
 - Some legacy settings, including `open_dst_dir_when_done`, are not applied by
   the C implementation.
 - Images are always turned upright from their EXIF orientation

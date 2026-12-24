@@ -73,12 +73,20 @@ expect zipped_zip/inner.jpg
 expect seven_7z/inner.jpg
 [ "$(cat "$work/out/docs/note.txt")" = "plain file" ]
 [ "$(stat -c '%a %Y' "$work/out/docs/note.txt")" = "$(stat -c '%a %Y' "$work/in/docs/note.txt")" ]
-if [ $video = yes ]; then
+# check_videos DIRECTORY
+check_videos() {
     for name in clip old; do
-        expect "video/$name.mp4"
-        seconds=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$work/out/video/$name.mp4")
-        case "$seconds" in 1.9* | 2.*) ;; *) echo "$name.mp4 lasts $seconds s, not 2" >&2; exit 1 ;; esac
+        seconds=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$1/$name.mp4")
+        case "$seconds" in 1.9* | 2.*) ;; *) echo "$1/$name.mp4 lasts '$seconds' s, not 2" >&2; exit 1 ;; esac
     done
+}
+if [ $video = yes ]; then check_videos "$work/out/video"; fi
+# The ffmpeg engine must work with every distribution's ffmpeg that has x265.
+if ffmpeg -v error -encoders 2>/dev/null | grep -q libx265; then
+    ffmpeg -version | head -n 1
+    incoming -e ffmpeg -i "$SAMPLES/video" -o "$work/out-ffmpeg" || { cat "$HOME/.config/log/incoming.log"; exit 1; }
+    check_videos "$work/out-ffmpeg"
+    grep -q "Video command: ffmpeg" "$HOME/.config/log/incoming.log"
 fi
 # Nothing may be deleted from the source unless its output checks out.
 incoming --unlink -i "$work/in" -o "$work/out-unlink"

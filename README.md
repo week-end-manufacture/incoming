@@ -18,7 +18,7 @@
 a single file), converts images and videos, extracts archives, and copies other
 files to an output directory.
 
-- Version: **1.1.0**
+- Version: **1.2.0**
 - Implementation: C11
 - License: [MIT](./LICENSE)
 - Repository: <https://github.com/week-end-manufacture/incoming>
@@ -192,7 +192,7 @@ duration before its source is deleted.
 
 ### Linux Packages
 
-Every release after 1.1.0 has packages for x86_64 (`amd64`) and arm64 on the
+Every release since 1.2.0 has packages for x86_64 (`amd64`) and arm64 on the
 [Releases](https://github.com/week-end-manufacture/incoming/releases) page.
 Download the one for your distribution and CPU, then run the matching command
 in the download folder:

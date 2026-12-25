@@ -8,6 +8,7 @@
 #include "libincoming/image.h"
 #include "libincoming/items.h"
 #include "libincoming/log.h"
+#include "libincoming/modules.h"
 #include "libincoming/paths.h"
 #include "libincoming/process.h"
 #include "libincoming/report.h"
@@ -452,6 +453,7 @@ int main(int argc, char **argv)
     }
     select_video_engine(&engine, &config);
     if (config.video_enabled && !dummy && !engine.use_ffmpeg) read_handbrake_choice(&config);
+    report_modules(&config, log_dir, !dry_run);
     print_process_start(&engine, log_path);
     if (S_ISREG(source_info.st_mode)) {
         const char *slash = strrchr(config.src_dir, '/');

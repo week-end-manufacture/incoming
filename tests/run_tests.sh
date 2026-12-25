@@ -24,11 +24,13 @@ mkdir -p "$FAKEBIN"
 # magick [-limit NAME VALUE]... CODER:SRC -quality Q [-strip] OUT : copy SRC to
 # OUT, or fail on demand. The input must carry an explicit decoder prefix.
 # Each call appends its name and arguments to $MAGICK_ARGS; with
-# FAKE_NO_MAGICK set, magick behaves as if it were not installed.
+# FAKE_NO_MAGICK set, magick behaves as if it were not installed. Like the
+# other fakes, it only tells its version when asked for it.
 cat > "$FAKEBIN/magick" <<'EOF'
 #!/bin/sh
 name=${0##*/}
 [ "$name" = magick ] && [ -n "${FAKE_NO_MAGICK:-}" ] && exit 127
+[ "$1" = -version ] && { echo "Version: ImageMagick 7.1.2-3 Q16-HDRI x86_64 23340 https://imagemagick.org"; exit 0; }
 echo "$name $*" >> "${MAGICK_ARGS:-/dev/null}"
 # MAGICK_SLEEP keeps each conversion busy; how many run at once is appended
 # to $MAGICK_RUNNING.count.
@@ -54,6 +56,7 @@ cp "$FAKEBIN/magick" "$FAKEBIN/convert"
 # named broken* fails after writing a partial output.
 cat > "$FAKEBIN/HandBrakeCLI" <<EOF
 #!/bin/sh
+[ "\$1" = --version ] && { echo "HandBrake 1.11.2"; exit 0; }
 echo "\$*" >> "$WORK/handbrake.args"
 running="$WORK/hb-running"
 mkdir -p "\$running"
@@ -72,6 +75,7 @@ EOF
 # 7z x -y -aoa -bd -oDIR ARCHIVE : the destination must come as -oDIR.
 cat > "$FAKEBIN/7z" <<'EOF'
 #!/bin/sh
+[ $# -eq 0 ] && { printf '\n7-Zip (z) 25.01 (x64) : Copyright (c) 1999-2025 Igor Pavlov\n'; exit 0; }
 dir=
 for arg; do case "$arg" in -o*) dir=${arg#-o} ;; esac; done
 [ -n "$dir" ] || { echo "no -o argument" >&2; exit 2; }
@@ -739,6 +743,7 @@ FFBIN="$WORK/ffbin"; mkdir -p "$FFBIN"
 cat > "$FFBIN/ffmpeg" <<'EOF'
 #!/bin/sh
 case " $* " in
+" -version ") echo "ffmpeg version 8.0-custom Copyright (c) 2000-2025 the FFmpeg developers"; exit 0 ;;
 *" -encoders "*)
     for name in libx264 libx265 libsvtav1 hevc_videotoolbox h264_videotoolbox aac aac_at ac3 libopus; do
         [ "$name" = "${FFMPEG_NO:-}" ] || echo " V....D $name  description"
@@ -960,6 +965,57 @@ check "with HandBrake" '[ ! -s "$FFMPEG_ARGS" ] && [ -s "$WORK/handbrake.args" ]
 rm "$HOME/.config/incoming/handbrake_preset.json"
 run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/out-ffmpeg"; status=$?
 check "ffmpeg needs neither HandBrake nor its preset" '[ $status -eq 0 ] && [ -f "$T/out-ffmpeg/clip.mp4" ] && [ ! -s "$WORK/handbrake.args" ]'
+
+echo "module versions are shown, and what changed since the last run"
+new_home modules
+T="$WORK/modules"; mkdir -p "$T/in" "$T/bin"; echo n > "$T/in/note.txt"
+STATE="$HOME/.config/log/module_versions.txt"
+# module NAME TEXT : a program that writes TEXT, whatever it is asked
+module() { printf '#!/bin/sh\nprintf "%%b" "%s"\n' "$2" > "$T/bin/$1"; chmod +x "$T/bin/$1"; }
+run_modules() { (PATH="$T/bin"; export PATH; run -i "$T/in" -o "$T/out" "$@"); }
+shows() { grep -q -- "^- $1  *$2\$" "$WORK/stdout"; }
+changes_shown() { grep -q "Changed since the last run" "$WORK/stdout"; }
+ln -s "$(command -v sh)" "$T/bin/sh"
+module HandBrakeCLI 'HandBrake 1.11.1\n'
+module ffmpeg 'ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023\nbuilt with gcc 13\n'
+module convert 'Version: ImageMagick 6.9.12-98 Q16 x86_64 18038\n'
+module 7za '\n7-Zip (a) [64] 16.02 : Copyright (c) 1999-2016 Igor Pavlov\n'
+module unzip 'UnZip 6.00 of 20 April 2009, by Debian.\n'
+run_modules; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "versions shown" 'shows HandBrake 1.11.1 && shows ffmpeg 6.1.1-3ubuntu5 && shows ImageMagick 6.9.12-98 && shows 7-Zip 16.02 && shows UnZip 6.00'
+check "shown before the process starts" '[ "$(grep -n "^Modules" "$WORK/stdout" | cut -d: -f1)" -lt "$(grep -n "^Process start" "$WORK/stdout" | cut -d: -f1)" ]'
+check "optional programs that are missing are left out" '! grep -q "UnRAR\|ExifTool" "$WORK/stdout"'
+check "versions logged" 'log_has "Module: HandBrake 1.11.1"'
+check "first run: nothing to compare with" '! changes_shown && [ -f "$STATE" ]'
+run_modules; check "same versions: nothing reported" '! changes_shown'
+module HandBrakeCLI 'HandBrake 1.11.2\n'; rm "$T/bin/unzip"; module unrar '\nUNRAR 7.12 freeware      Copyright (c) 1993-2025\n'
+cp "$STATE" "$WORK/state.before"
+run_modules --dry-run
+check "dry run: reported, but not remembered" 'shows HandBrake "1.11.1 -> 1.11.2" && cmp -s "$STATE" "$WORK/state.before"'
+run_modules
+check "changed, removed and added programs reported" 'shows HandBrake "1.11.1 -> 1.11.2" && shows UnZip "6.00 -> not installed" && shows UnRAR "not installed -> 7.12"'
+check "only those" '! grep -q "^- ffmpeg .*->" "$WORK/stdout"'
+check "changes logged" 'log_has "Module changed since the last run: HandBrake 1.11.1 -> 1.11.2"'
+run_modules; check "reported once" '! changes_shown && shows UnZip "not installed"'
+module HandBrakeCLI 'HandBrake 1.12.0\n'
+run_modules -e ffmpeg; check "ffmpeg engine: HandBrake is not asked" '! grep -q "HandBrake " "$WORK/stdout" && ! changes_shown'
+run_modules; check "reported once HandBrake is used again" 'shows HandBrake "1.11.2 -> 1.12.0"'
+module HandBrakeCLI 'something else\n'
+run_modules; check "unreadable version: no change" 'shows HandBrake "unknown version" && ! changes_shown'
+module HandBrakeCLI 'HandBrake 1.12.0\033[31mred\n'
+run_modules; check "only version characters are shown" 'shows HandBrake 1.12.0 && ! changes_shown'
+printf 'garbage\n\nhandbrake\nffmpeg 5.0\n%0300d\n' 0 > "$STATE"
+run_modules; status=$?; check "damaged versions file: still runs" '[ $status -eq 0 ] && shows ffmpeg "5.0 -> 6.1.1-3ubuntu5"'
+sed 's/^incoming .*/incoming 0.9/' "$STATE" > "$WORK/state.new"; cp "$WORK/state.new" "$STATE"
+run_modules; check "a new incoming is reported too" 'shows incoming "0.9 -> .*"'
+printf '#!/bin/sh\necho "HandBrake 1.12.0"\nexec %s 60\n' "$(command -v sleep)" > "$T/bin/HandBrakeCLI"
+SECONDS_BEFORE=$(date +%s); run_modules; status=$?
+check "a program that hangs is given up" '[ $status -eq 0 ] && [ $(($(date +%s) - SECONDS_BEFORE)) -lt 20 ] && shows HandBrake 1.12.0'
+(PATH="$T/bin"; export PATH; exec "$BIN" -i "$T/in" -o "$T/out-stop") >/dev/null 2>&1 </dev/null &
+pid=$!; sleep 1; kill -TERM $pid; wait $pid; status=$?
+check "stopped while asking: exit status 143" '[ $status -eq 143 ]'
+check "no temporary files left" '[ -z "$(find "$HOME/.config/log" -name "module_versions.txt.*")" ]'
 
 echo "copies keep permissions and dates"
 new_home metadata

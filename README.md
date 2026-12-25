@@ -69,6 +69,8 @@ Notes on speed and hardware:
 - Preview the output structure with `--dummy`
 - Delete successfully converted or copied source files with `--unlink`
 - Write processing logs and display per-file progress
+- Show the versions of HandBrake, ffmpeg and the other programs a run uses,
+  and which of them changed since the last run
 
 > **Note:** The C implementation classifies files by extension. It does not
 > inspect MIME types, so file extensions must be correct.
@@ -569,6 +571,32 @@ When a run starts in a terminal at least 80 columns wide, incoming shows its
 icon and name as a banner. The icon uses 24-bit color when `COLORTERM` is
 `truecolor` or `24bit`, and 256 colors otherwise. Set `NO_COLOR=1` for a
 monochrome outline. Piped or redirected output gets the plain version line.
+
+### Module Versions
+
+Next come the versions of the programs the run uses. When one was updated,
+installed or removed since the last run, that is listed too:
+
+```text
+Modules
+- HandBrake    1.11.2
+- ffmpeg       9.1
+- ImageMagick  7.1.2-3
+- UnZip        6.00
+- 7-Zip        25.01
+
+Changed since the last run
+- HandBrake    1.11.1 -> 1.11.2
+```
+
+Only programs the settings call for are listed: no HandBrake with
+`--video_engine ffmpeg`, and no ImageMagick with image processing off. A
+change is shown once, by the next run that uses the program, and both lists
+also go to the log. The versions are kept in `module_versions.txt` in the log
+directory (`~/.config/log` by default); without that file the next run has
+nothing to compare with. `--dry-run` shows changes but does not save them. A
+program that does not answer within 5 seconds is shown without a version, and
+the run goes on.
 
 ### Basic Processing
 

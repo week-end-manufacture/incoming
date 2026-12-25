@@ -8,6 +8,7 @@ set -u
 
 BIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/incoming-tests.XXXXXX")
+CONFIG_DIR=$(cd "$(dirname "$0")/../src/config" && pwd)
 PASS=0
 FAIL=0
 trap 'rm -rf "$WORK"' EXIT INT TERM
@@ -118,6 +119,12 @@ EOF
 "image_process":{"image_process_toggle":true,"output_ext":".jpg","output_quality":85}}
 EOF
     echo '{}' > "$HOME/.config/incoming/handbrake_preset.json"
+}
+
+# video_settings KEYS : add KEYS to the preset's video_process
+video_settings() {
+    sed "s|\"video_process_toggle\":true,|&$1|" "$HOME/.config/incoming/preset/preset.json" > "$WORK/preset.new"
+    cp "$WORK/preset.new" "$HOME/.config/incoming/preset/preset.json"
 }
 
 run() { "$BIN" "$@" </dev/null >"$WORK/stdout" 2>"$WORK/stderr"; }
@@ -342,8 +349,13 @@ set_parallel '"mode":"auto","encode_engines":2,"jobs_per_engine":2'
 reset_handbrake_log
 run -i "$T/in" -o "$T/out2"; status=$?
 check "exit status 0" '[ $status -eq 0 ]'
-check "VideoToolbox encoder: engines x jobs_per_engine" \
-    'log_has "2 encode engines x 2 per engine"'
+if [ "$(uname -s)" = Darwin ]; then
+    check "VideoToolbox encoder: engines x jobs_per_engine" \
+        'log_has "2 encode engines x 2 per engine"'
+else
+    check "VideoToolbox encoder off macOS: one software job" \
+        'log_has "Video jobs: 1 (auto: x265 instead of .vt_h265."'
+fi
 
 echo "invalid --video_jobs is rejected"
 new_home parallelbad
@@ -683,6 +695,323 @@ run; status=$?
 check "no input: exit status 2" '[ $status -eq 2 ]'
 check "no input: says what to do" 'grep -q "No input given" "$WORK/stderr" "$WORK/stdout"'
 
+echo "a VideoToolbox preset still converts where there is no VideoToolbox"
+new_home vtfallback
+T="$WORK/vtfallback"; mkdir -p "$T/in"; echo v > "$T/in/clip.mov"
+if [ "$(uname -s)" != Darwin ]; then
+    for pair in vt_h265:x265:24 vt_h265_10bit:x265_10bit:24 vt_h264:x264:22; do
+        wanted=${pair#*:}
+        echo "{\"PresetList\":[{\"VideoEncoder\":\"${pair%%:*}\"}]}" > "$HOME/.config/incoming/handbrake_preset.json"
+        reset_handbrake_log
+        run -i "$T/in" -o "$T/out-${pair%%:*}"; status=$?
+        check "${pair%%:*}: exit status 0" '[ $status -eq 0 ]'
+        check "${pair%%:*} replaced by ${wanted%:*}" \
+            'grep -q -- "--encoder ${wanted%:*} --encoder-preset fast --quality ${wanted#*:}\$" "$WORK/handbrake.args"'
+    done
+    check "replacement is logged" 'log_has "works only on macOS; using x264"'
+fi
+echo '{"PresetList":[{"VideoEncoder":"nvenc_h265"}]}' > "$HOME/.config/incoming/handbrake_preset.json"
+reset_handbrake_log
+run -i "$T/in" -o "$T/out-own"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "any other encoder is left alone" '! grep -q -- "--encoder" "$WORK/handbrake.args"'
+
+echo "HandBrake is told which preset to use unless it is marked as default"
+new_home hbname
+T="$WORK/hbname"; mkdir -p "$T/in"; echo v > "$T/in/clip.mov"
+echo '{"PresetList":[{"Folder":true,"PresetName":"Mine","ChildrenArray":[{"PresetName":"My 4K","Default":false,"VideoEncoder":"nvenc_h265"}]}]}' > "$HOME/.config/incoming/handbrake_preset.json"
+reset_handbrake_log
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "preset named" 'grep -q -- "--preset My 4K" "$WORK/handbrake.args"'
+echo '{"PresetList":[{"PresetName":"Other","VideoEncoder":"x264"},{"PresetName":"Mine","Default":true,"VideoEncoder":"nvenc_h265"}]}' > "$HOME/.config/incoming/handbrake_preset.json"
+reset_handbrake_log
+run -i "$T/in" -o "$T/out-default"; status=$?
+check "default preset: not named" '[ $status -eq 0 ] && ! grep -q -- "--preset " "$WORK/handbrake.args"'
+check "default preset: its encoder counts, not the first one's" 'log_has "nvenc_h265"'
+
+# --- ffmpeg engine ----------------------------------------------------------
+# ffmpeg [-hwaccel ...] -i file:SRC ... file:OUT : copy SRC to OUT and report
+# progress. Arguments go to $FFMPEG_ARGS. By the name of the source:
+# broken* fails, hwfail* fails with hardware decoding, short* stops early.
+# FFMPEG_OLD: a version from before -fps_mode. FFMPEG_NO: an encoder it lacks.
+FFBIN="$WORK/ffbin"; mkdir -p "$FFBIN"
+cat > "$FFBIN/ffmpeg" <<'EOF'
+#!/bin/sh
+case " $* " in
+*" -encoders "*)
+    for name in libx264 libx265 libsvtav1 hevc_videotoolbox h264_videotoolbox aac aac_at ac3 libopus; do
+        [ "$name" = "${FFMPEG_NO:-}" ] || echo " V....D $name  description"
+    done
+    exit 0 ;;
+*" -h encoder="*) echo "-prio_speed  prioritize encoding speed"; exit 0 ;;
+*" -h long "*) echo "-vsync  set video sync"; [ -n "${FFMPEG_OLD:-}" ] || echo "-fps_mode  set framerate mode"; exit 0 ;;
+*cropdetect*)
+    printf 'lavfi.cropdetect.x=0\nlavfi.cropdetect.y=%d\nlavfi.cropdetect.w=1920\nlavfi.cropdetect.h=%d\n' \
+        "${FFMPEG_BORDER:-0}" $((1080 - 2 * ${FFMPEG_BORDER:-0}))
+    exit 0 ;;
+esac
+echo "$*" >> "$FFMPEG_ARGS"
+src=; previous=
+for arg; do [ "$previous" = -i ] && src=${arg#file:}; previous=$arg; done
+out=${previous#file:}
+seconds=9900000
+case "${src##*/}" in
+broken*) printf partial > "$out"; echo "moov atom is damaged" >&2; echo "Conversion failed!" >&2; exit 1 ;;
+hwfail*) case "$*" in *-hwaccel*) echo "hardware refuses" >&2; exit 1 ;; esac ;;
+short*) seconds=2000000 ;;
+esac
+cp "$src" "$out"
+printf 'frame=10\nfps=100.0\nout_time_us=%s\nprogress=end\n' "$seconds"
+EOF
+# ffprobe: the description in $FFPROBE_JSON, after $FFPROBE_SLEEP seconds, or
+# the duration of a finished file.
+cat > "$FFBIN/ffprobe" <<'EOF'
+#!/bin/sh
+[ -n "${FFPROBE_SLEEP:-}" ] && sleep "$FFPROBE_SLEEP"
+case "$*" in
+*" json "*) cat "$FFPROBE_JSON" ;;
+*short*.mp4) echo 2.0 ;;
+*) echo 10.0 ;;
+esac
+EOF
+chmod +x "$FFBIN"/*
+FFMPEG_ARGS="$WORK/ffmpeg.args"; export FFMPEG_ARGS
+run_ffmpeg() {
+    : > "$FFMPEG_ARGS"; reset_handbrake_log
+    (PATH="$FFBIN:$PATH"; export PATH FFPROBE_JSON; run "$@")
+}
+has_args() { grep -q -- "$1" "$FFMPEG_ARGS"; }
+# video_stream WIDTH HEIGHT RATE [MORE] : a stream as ffprobe describes it
+video_stream() {
+    printf '{"index":0,"codec_type":"video","codec_name":"h264","width":%s,"height":%s,"pix_fmt":"yuv420p","avg_frame_rate":"%s","color_space":"bt709","color_transfer":"bt709","color_primaries":"bt709"%s}' "$1" "$2" "$3" "${4:-}"
+}
+probe_json() { echo "{\"format\":{\"duration\":\"10.0\"},\"streams\":[$1]}" > "$2"; }
+probe_json "$(video_stream 1920 1080 30/1),{\"index\":1,\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"channels\":2,\"sample_rate\":\"48000\"},{\"index\":2,\"codec_type\":\"audio\",\"codec_name\":\"pcm_s16le\",\"channels\":2,\"sample_rate\":\"48000\"}" "$WORK/plain.json"
+FFPROBE_JSON="$WORK/plain.json"
+# hb_preset [KEYS] : an x264 preset, or one with other KEYS in front (the first of a kind counts)
+hb_preset() {
+    cat > "$HOME/.config/incoming/handbrake_preset.json" <<EOF
+{"PresetList":[{${1:-}"PresetName":"T","Default":true,"VideoEncoder":"x264","VideoPreset":"fast","VideoQualityType":2,
+"VideoQualitySlider":21.5,"VideoFramerate":"auto","VideoFramerateMode":"vfr","VideoProfile":"high","VideoLevel":"4.1",
+"FileFormat":"av_mp4","Optimize":true,"ChapterMarkers":true,"MetadataPassthrough":true,"PictureCropMode":2,"PicturePAR":"auto",
+"AudioCopyMask":["copy:aac"],"AudioEncoderFallback":"av_aac","AudioTrackSelectionBehavior":"all","AudioLanguageList":["any"],
+"AudioList":[{"AudioEncoder":"copy:aac","AudioBitrate":160,"AudioMixdown":"stereo","AudioSamplerate":"auto"}]}]}
+EOF
+}
+
+echo "ffmpeg engine: follows the HandBrake preset"
+new_home ffbasic; hb_preset
+T="$WORK/ffbasic"; mkdir -p "$T/in"; echo v > "$T/in/-cl:ip.mov"
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "output written" 'cmp -s "$T/in/-cl:ip.mov" "$T/out/-cl:ip.mp4"'
+check "HandBrake not used" '[ ! -s "$WORK/handbrake.args" ]'
+check "engine shown" 'grep -qi "ffmpeg" "$WORK/stdout"'
+check "encoder, speed and quality" 'has_args "-c:v libx264 .*-preset fast .*-crf 21.5 " && has_args "-profile:v high "'
+check "key frames like HandBrake" 'has_args "-g 300 .*-keyint_min 30 "'
+check "level limits the bit rate too" 'has_args "vbv-maxrate=62500:vbv-bufsize=78125"'
+check "frames keep their times" 'has_args "-enc_time_base:v 1:90000 -fps_mode:v vfr "'
+# Like HandBrake, Apple's AAC encoder on macOS and ffmpeg's own elsewhere.
+if [ "$(uname -s)" = Darwin ]; then AAC=aac_at; else AAC=aac; fi
+check "aac copied, pcm encoded" 'has_args "-map 0:1 -c:a:0 copy " && has_args "-map 0:2 -c:a:1 $AAC "'
+check "no filters needed" '! has_args "-filter:v"'
+check "metadata, chapters and streaming order" 'has_args "-map_metadata 0 -map_chapters 0 " && has_args "+faststart"'
+check "only local files are opened" 'has_args "-protocol_whitelist file "'
+(FFMPEG_OLD=1; export FFMPEG_OLD; run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/out-old"); status=$?
+check "older ffmpeg: uses the older option" '[ $status -eq 0 ] && has_args "-vsync vfr " && ! has_args "fps_mode"'
+run_ffmpeg -i "$T/in" -o "$T/out-hb"; status=$?
+check "HandBrake is the default engine" '[ $status -eq 0 ] && [ -s "$WORK/handbrake.args" ] && [ ! -s "$FFMPEG_ARGS" ]'
+run_ffmpeg -e vlc -i "$T/in" -o "$T/out-bad"; status=$?
+check "unknown engine: exit status 2" '[ $status -eq 2 ] && [ ! -e "$T/out-bad/-cl:ip.mp4" ]'
+video_settings '"video_engine":"ffmpeg",'
+run_ffmpeg -i "$T/in" -o "$T/out-set"; status=$?
+check "video_engine ffmpeg selects ffmpeg" '[ $status -eq 0 ] && [ -s "$FFMPEG_ARGS" ] && [ ! -s "$WORK/handbrake.args" ]'
+run_ffmpeg -e handbrake -i "$T/in" -o "$T/out-option"; status=$?
+check "the option overrides the setting" '[ $status -eq 0 ] && [ ! -s "$FFMPEG_ARGS" ] && [ -s "$WORK/handbrake.args" ]'
+
+echo "ffmpeg engine: its own settings need nothing from HandBrake"
+new_home ffown; rm "$HOME/.config/incoming/handbrake_preset.json"
+T="$WORK/ffown"; mkdir -p "$T/in"; echo v > "$T/in/c.mov"
+video_settings '"video_engine":"ffmpeg","ffmpeg":{"codec":"h264","bit_depth":10,"software_quality":19,"software_speed":"slow","max_width":1280,"max_height":720,"max_frame_rate":24,"audio_bitrate":128},'
+run_ffmpeg -i "$T/in" -o "$T/o1"; status=$?
+check "converts without HandBrake" '[ $status -eq 0 ] && [ -f "$T/o1/c.mp4" ] && [ ! -s "$WORK/handbrake.args" ]'
+check "codec, quality and speed" 'has_args "-c:v libx264 -pix_fmt yuv420p10le -preset slow -crf 19 "'
+check "limits" 'has_args "fps=24.000000,scale=1280:720:"'
+check "audio bit rate" 'has_args "-b:a:1 128k"'
+check "settings file shown" 'grep -q "with ffmpeg, settings: \[$HOME/.config/incoming/preset/preset.json\]" "$WORK/stdout"'
+echo 'not json' > "$HOME/.config/incoming/handbrake_preset.json"
+run_ffmpeg -i "$T/in" -o "$T/o2"; status=$?
+check "a broken HandBrake preset does not matter" '[ $status -eq 0 ] && [ -f "$T/o2/c.mp4" ] && ! log_has "not valid JSON"'
+hb_preset
+sed 's/"ffmpeg":{[^}]*},//' "$HOME/.config/incoming/preset/preset.json" > "$HOME/.config/incoming/preset/travel.json"
+run_ffmpeg -p travel -i "$T/in" -o "$T/o3"
+check "-p with a HandBrake preset replaces the settings" 'has_args "-crf 21.5 "'
+rm "$HOME/.config/incoming/handbrake_preset.json"
+run_ffmpeg -p travel -i "$T/in" -o "$T/o4"; status=$?
+check "no settings at all: H.265 built in" '[ $status -eq 0 ] && [ -f "$T/o4/c.mp4" ] && has_args "-c:v [a-z]*\(265\|hevc\)"'
+sed 's/"h264"/"vp9"/' "$HOME/.config/incoming/preset/preset.json" > "$HOME/.config/incoming/preset/vp9.json"
+run_ffmpeg -p vp9 -i "$T/in" -o "$T/o5"; status=$?
+check "unknown codec: fails and says why" '[ $status -eq 1 ] && log_has "codec must be h264, h265 or av1" && [ ! -s "$FFMPEG_ARGS" ]'
+
+echo "ffmpeg engine: picture and encoder settings"
+new_home ffpicture
+T="$WORK/ffpicture"; mkdir -p "$T/in"; echo v > "$T/in/c.mov"
+hb_preset '"PictureWidth":1280,"PictureHeight":720,"VideoFramerate":"30","VideoFramerateMode":"pfr",'
+FFPROBE_JSON="$WORK/60.json"; probe_json "$(video_stream 3840 2160 60/1)" "$FFPROBE_JSON"
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o1"
+check "limits size and frame rate" 'has_args "-filter:v fps=30.000000,scale=1280:720:flags=lanczos+accurate_rnd " && has_args "-g 300 "'
+FFPROBE_JSON="$WORK/portrait.json"; probe_json "$(video_stream 3840 2160 30/1 ',"side_data_list":[{"rotation":-90}]')" "$FFPROBE_JSON"
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o1p"
+check "portrait: each side limited on its own, like HandBrake" 'has_args "scale=1280:720:"'
+hb_preset '"PictureWidth":1280,"PictureHeight":720,"PicturePAR":"off",'
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o1s"
+check "portrait with square pixels: keeps its shape" 'has_args "scale=406:720:"'
+hb_preset '"PictureWidth":1280,"PictureHeight":720,"VideoFramerate":"30","VideoFramerateMode":"pfr",'
+FFPROBE_JSON="$WORK/24.json"; probe_json "$(video_stream 640 480 24000/1001)" "$FFPROBE_JSON"
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o2"
+check "smaller sources are left alone" '! has_args "-filter:v"'
+FFPROBE_JSON="$WORK/plain.json"; hb_preset '"PictureCropMode":0,'
+(FFMPEG_BORDER=140; export FFMPEG_BORDER; run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o3")
+check "black borders cut off" 'has_args "-filter:v crop=1920:800:0:140 "'
+FFPROBE_JSON="$WORK/interlaced.json"
+echo '{"format":{"duration":"10"},"streams":[{"index":0,"codec_type":"video","width":720,"height":576,"pix_fmt":"yuv420p","field_order":"tt","sample_aspect_ratio":"64:45","avg_frame_rate":"25/1"}]}' > "$FFPROBE_JSON"
+hb_preset '"PictureDeinterlaceFilter":"decomb","PictureCombDetectPreset":"default",'
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o4"
+check "interlaced source deinterlaced" 'has_args "bwdif=mode=send_frame:deint=interlaced"'
+check "missing color description filled in" 'has_args "setparams=color_primaries=bt470bg:color_trc=bt709:colorspace=smpte170m"'
+FFPROBE_JSON="$WORK/plain.json"; hb_preset '"VideoEncoder":"x265_10bit","VideoQualitySlider":24,"VideoProfile":"auto","VideoLevel":"auto","VideoOptionExtra":"aq-mode=3",'
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o5"
+check "10-bit HEVC with extra options" 'has_args "-c:v libx265 -pix_fmt yuv420p10le " && has_args "x265-params [^ ]*aq-mode=3" && has_args "-tag:v hvc1"'
+hb_preset '"VideoEncoder":"svt_av1","VideoPreset":"8","VideoProfile":"auto","VideoLevel":"auto",'
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o6"
+check "AV1" 'has_args "-c:v libsvtav1 " && has_args "-preset 8 " && has_args "svtav1-params tune=0"'
+hb_preset '"VideoEncoder":"vt_h265","VideoPreset":"speed","VideoQualitySlider":55,"VideoProfile":"auto","VideoLevel":"auto",'
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o7"
+if [ "$(uname -s)" = Darwin ]; then
+    check "VideoToolbox, frames stay on the media engine" \
+        'has_args "-hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld .*-c:v hevc_videotoolbox .*-prio_speed 1 -bf 2 -g 301 "'
+    echo v > "$T/in/hwfail.mov"
+    run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o8"; status=$?
+    check "failed hardware decoding is repeated in software" '[ $status -eq 0 ] && [ -f "$T/o8/hwfail.mp4" ] && log_has "trying again in software"'
+else
+    check "VideoToolbox replaced by x265" 'has_args "-c:v libx265 .*-preset fast .*-crf 24 "'
+fi
+
+echo "ffmpeg engine: never replaced by HandBrake"
+new_home ffstrict; hb_preset; FFPROBE_JSON="$WORK/plain.json"
+T="$WORK/ffstrict"; mkdir -p "$T/in"; echo v > "$T/in/c.mov"
+used_handbrake() { [ -f "$1/c.mp4" ] && [ -s "$WORK/handbrake.args" ] && [ ! -s "$FFMPEG_ARGS" ]; }
+used_ffmpeg() { [ -f "$1/c.mp4" ] && [ ! -s "$WORK/handbrake.args" ] && [ -s "$FFMPEG_ARGS" ]; }
+(FFMPEG_NO=libx264; export FFMPEG_NO; run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o1"); status=$?
+check "encoder missing: fails and says why" '[ $status -eq 1 ] && log_has "has no encoder for" && [ ! -s "$WORK/handbrake.args" ]'
+hb_preset '"PictureDenoiseFilter":"nlmeans","PictureDenoisePreset":"light",'; run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o2"
+check "filter only HandBrake has: left out and named" 'used_ffmpeg "$T/o2" && log_has "cannot apply PictureDenoiseFilter"'
+hb_preset '"VideoEncoder":"nvenc_h265",'; run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/o3"
+check "encoder with no equivalent: x265" 'used_ffmpeg "$T/o3" && has_args "-c:v libx265 .*-crf 24 " && log_has "no encoder .nvenc_h265., only libx265"'
+hb_preset
+mkdir -p "$T/bin"; cp "$FAKEBIN/HandBrakeCLI" "$T/bin/"
+(PATH="$T/bin"; export PATH; run -e ffmpeg -i "$T/in" -o "$T/o4"); status=$?
+check "ffmpeg not installed" '[ $status -eq 1 ] && [ ! -e "$T/o4/c.mp4" ] && log_has "not both installed"'
+
+echo "HandBrake engine: ffmpeg stands in when HandBrake is not installed"
+new_home hbmissing; hb_preset; video_settings '"video_engine":"handbrake","ffmpeg":{"codec":"h265"},'
+T="$WORK/hbmissing"; mkdir -p "$T/in" "$T/bin"; echo v > "$T/in/c.mov"
+for tool in sh cp cat; do ln -s "$(command -v $tool)" "$T/bin/$tool"; done
+(PATH="$T/bin"; export PATH; run -i "$T/in" -o "$T/o1"); status=$?
+check "neither installed: fails and says why" '[ $status -eq 1 ] && log_has "HandBrakeCLI is not installed, so"'
+cp "$FFBIN/ffmpeg" "$FFBIN/ffprobe" "$T/bin/"
+reset_handbrake_log; : > "$FFMPEG_ARGS"
+(PATH="$T/bin"; export PATH FFPROBE_JSON; run -i "$T/in" -o "$T/o2"); status=$?
+check "ffmpeg used, with the HandBrake preset" '[ $status -eq 0 ] && used_ffmpeg "$T/o2" && has_args "-c:v libx264 .*-crf 21.5 " && log_has "not installed; using ffmpeg"'
+
+echo "ffmpeg engine: failures keep the source"
+new_home fffail; hb_preset
+T="$WORK/fffail"; mkdir -p "$T/in"
+for name in broken short good; do echo "$name" > "$T/in/$name.mov"; done
+run_ffmpeg -e ffmpeg -u -i "$T/in" -o "$T/out"; status=$?
+check "non-zero exit" '[ $status -ne 0 ]'
+check "failed: source kept, no output" '[ -f "$T/in/broken.mov" ] && [ ! -e "$T/out/broken.mp4" ]'
+check "failed: reason logged" 'log_has "ffmpeg process failed: moov atom is damaged"'
+check "ended early: source and output kept" '[ -f "$T/in/short.mov" ] && [ -f "$T/out/short.mp4" ] && log_has "lasts 2.0 s but its source lasts 10.0 s"'
+check "converted: source removed" '[ ! -e "$T/in/good.mov" ] && [ -f "$T/out/good.mp4" ]'
+check "no partial files left" '[ -z "$(find "$T/out" -name ".ic-partial-*")" ]'
+FFPROBE_JSON="$WORK/novideo.json"; probe_json '{"index":0,"codec_type":"video","width":500,"height":500,"disposition":{"attached_pic":1}}' "$FFPROBE_JSON"
+run_ffmpeg -e ffmpeg -i "$T/in/broken.mov" -o "$T/out2"; status=$?
+check "no video in the file: says so" '[ $status -ne 0 ] && log_has "ffprobe finds no readable video" && [ ! -s "$FFMPEG_ARGS" ]'
+FFPROBE_JSON="$WORK/plain.json"; export FFPROBE_JSON; : > "$FFMPEG_ARGS"
+mkdir -p "$T/stop"; echo v > "$T/stop/c.mov"
+(PATH="$FFBIN:$PATH"; FFPROBE_SLEEP=2; export PATH FFPROBE_SLEEP; exec "$BIN" -e ffmpeg -u -i "$T/stop" -o "$T/out3") >/dev/null 2>&1 </dev/null &
+pid=$!; sleep 1; kill -TERM $pid; wait $pid; status=$?
+check "stopped while reading the source: exit status 143" '[ $status -eq 143 ]'
+check "stopped: nothing encoded, source kept" '[ ! -s "$FFMPEG_ARGS" ] && [ -f "$T/stop/c.mov" ]'
+
+echo "the shipped example configuration works as installed"
+HOME="$WORK/home-shipped"; export HOME
+mkdir -p "$HOME/.config/incoming"
+cp -R "$CONFIG_DIR"/* "$HOME/.config/incoming/"
+T="$WORK/shipped"; mkdir -p "$T/in/sub"
+echo v > "$T/in/clip.mov"; echo p > "$T/in/photo.png"; echo n > "$T/in/sub/note.txt"
+run_ffmpeg -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "video, image and other file written" \
+    '[ -f "$T/out/clip.mp4" ] && [ -f "$T/out/photo.jpg" ] && [ -f "$T/out/sub/note.txt" ]'
+check "with HandBrake" '[ ! -s "$FFMPEG_ARGS" ] && [ -s "$WORK/handbrake.args" ]'
+rm "$HOME/.config/incoming/handbrake_preset.json"
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/out-ffmpeg"; status=$?
+check "ffmpeg needs neither HandBrake nor its preset" '[ $status -eq 0 ] && [ -f "$T/out-ffmpeg/clip.mp4" ] && [ ! -s "$WORK/handbrake.args" ]'
+
+echo "copies keep permissions and dates"
+new_home metadata
+T="$WORK/metadata"; mkdir -p "$T/in"
+echo '#!/bin/sh' > "$T/in/tool.sh"; chmod 750 "$T/in/tool.sh"
+echo secret > "$T/in/key.txt"; chmod 600 "$T/in/key.txt"
+touch -t 202001020304 "$T/in/tool.sh" "$T/in/key.txt"
+run -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "executable bit kept" 'ls -l "$T/out/tool.sh" | grep -q "^-rwxr-x---"'
+check "private file stays private" 'ls -l "$T/out/key.txt" | grep -q "^-rw-------"'
+check "date kept" '[ ! "$T/out/key.txt" -nt "$T/in/key.txt" ] && [ ! "$T/in/key.txt" -nt "$T/out/key.txt" ]'
+
+echo "other names for the same tools: convert, 7zz, and 7-Zip for RAR"
+# A PATH with nothing but basic tools and the ones named here.
+OTHERBIN="$WORK/otherbin"; mkdir -p "$OTHERBIN"
+for tool in sh cp cat ls wc tr sleep rm mkdir ln unzip; do
+    ln -s "$(command -v $tool)" "$OTHERBIN/$tool"
+done
+cp "$FAKEBIN/convert" "$OTHERBIN/convert"
+cp "$FAKEBIN/7z" "$OTHERBIN/7zz"
+new_home othernames
+T="$WORK/othernames"; mkdir -p "$T/in" "$T/pack"
+echo p > "$T/in/photo.png"; echo c > "$T/pack/three.txt"
+(cd "$T/pack" && zip -q "$T/in/seven.7z" three.txt && zip -q "$T/in/roshal.rar" three.txt)
+(PATH="$OTHERBIN"; export PATH; run -i "$T/in" -o "$T/out"); status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "image converted with convert" '[ -f "$T/out/photo.jpg" ]'
+check "magick not tried when it is missing" '! grep -q "magick: " "$WORK/stderr"'
+check "7z extracted with 7zz" '[ -f "$T/out/seven_7z/three.txt" ]'
+check "RAR extracted with 7-Zip when there is no unrar" '[ -f "$T/out/roshal_rar/three.txt" ]'
+
+if [ "$(uname -s)" = Linux ] && command -v taskset >/dev/null 2>&1; then
+    echo "automatic job counts respect the CPUs the process may use"
+    new_home affinity
+    T="$WORK/affinity"; mkdir -p "$T/in"
+    for i in 1 2 3; do echo p > "$T/in/$i.png"; done
+    # The process may itself be pinned, so take the first CPU it is allowed.
+    cpu=$(sed -n 's/^Cpus_allowed_list:[^0-9]*\([0-9]*\).*/\1/p' /proc/self/status)
+    taskset -c "$cpu" "$BIN" -i "$T/in" -o "$T/out" </dev/null >/dev/null 2>&1; status=$?
+    check "exit status 0" '[ $status -eq 0 ]'
+    check "one CPU: one image job" 'log_has "Image jobs: 1 (auto: 1 performance cores"'
+fi
+
+if [ "$(uname -s)" != Darwin ]; then
+    echo "--settings names the folder where there is no desktop"
+    new_home settings
+    (unset DISPLAY WAYLAND_DISPLAY; run --settings); status=$?
+    check "exit status 0" '[ $status -eq 0 ]'
+    check "folder shown" 'grep -q "Settings: $HOME/.config/incoming" "$WORK/stdout"'
+fi
+
 echo "the log rotates and old reports are pruned"
 new_home logs
 T="$WORK/logs"; mkdir -p "$T/in" "$HOME/.config/log"
@@ -708,6 +1037,197 @@ run -i "$T/in" -o "$T/out"; run -i "$T/in" -o "$T/out2"; status=$?
 check "new log readable by owner only" 'ls -l "$HOME/.config/log/incoming.log" | grep -q "^-rw-------"'
 check "reports readable by owner only" '[ -z "$(ls -l "$HOME/.config/log" | grep "report_" | grep -v "^-rw-------")" ]'
 check "two runs in one second keep both reports" '[ "$(ls "$HOME/.config/log" | grep -c "^report_")" -eq 2 ]'
+
+# --- incoming config --------------------------------------------------------
+# config_home NAME : a home with the settings incoming ships with
+config_home() {
+    HOME="$WORK/home-config-$1"
+    export HOME
+    mkdir -p "$HOME/.config/incoming"
+    cp -R "$CONFIG_DIR"/* "$HOME/.config/incoming/"
+    SETTINGS="$HOME/.config/incoming/settings.json"
+    PRESET="$HOME/.config/incoming/preset/preset.json"
+}
+config() { "$BIN" config "$@" </dev/null >"$WORK/stdout" 2>"$WORK/stderr"; }
+value_is() { [ "$("$BIN" config get "$1" 2>/dev/null)" = "$2" ]; }
+# How many lines differ from the shipped file
+changed_lines() { diff "$1" "$2" | grep -c '^>'; }
+
+echo "config list and get show the shipped settings"
+config_home list
+config list; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "both files named" 'grep -q "^$SETTINGS" "$WORK/stdout" && grep -q "^$PRESET" "$WORK/stdout"'
+check "value and limits shown" 'grep -q "output_quality  *85 .*(0-100)" "$WORK/stdout"'
+check "every shipped value is valid" '[ ! -s "$WORK/stderr" ]'
+check "only parallel_jobs is a default" '[ "$(grep -c "(default)" "$WORK/stdout")" -eq 1 ]'
+cp "$WORK/stdout" "$WORK/list"; config
+check "list is what config alone does" 'cmp -s "$WORK/list" "$WORK/stdout"'
+check "get by key" 'value_is output_quality 85'
+check "get by full name" 'value_is video_process.parallel_encoding.max_jobs 8'
+check "get in any case" 'value_is handbrake_presets_path .config/incoming/handbrake_preset.json'
+check "files untouched by reading" 'cmp -s "$CONFIG_DIR/preset/preset.json" "$PRESET" && [ ! -e "$PRESET.bak" ]'
+# Setting each value to itself changes nothing, so each name and value is understood.
+same=0; total=0
+for key in $(awk '$1 ~ /^[A-Za-z]/ && !/^The / {print $1}' "$WORK/list"); do
+    total=$((total + 1))
+    value=$("$BIN" config get "$key")
+    [ -n "$value" ] || { same=$((same + 1)); continue; }
+    config set "$key" "$value" && value_is "$key" "$value" && same=$((same + 1))
+done
+check "all settings accept their own value ($same of $total)" '[ $total -gt 30 ] && [ $same -eq $total ]'
+
+echo "config set changes one value and nothing else"
+config_home set
+chmod 640 "$PRESET"
+config set output_quality 90; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "old and new value shown" 'grep -q "output_quality: 85 -> 90" "$WORK/stdout"'
+sed 's/"output_quality":85/"output_quality":90/' "$CONFIG_DIR/preset/preset.json" > "$WORK/expected"
+check "rest of the file is byte for byte the same" 'cmp -s "$WORK/expected" "$PRESET"'
+check "previous version kept" 'cmp -s "$CONFIG_DIR/preset/preset.json" "$PRESET.bak"'
+check "permissions kept" 'ls -l "$PRESET" | grep -q "^-rw-r-----"'
+check "no temporary file left" '[ "$(ls -A "$HOME/.config/incoming/preset" | wc -l | tr -d " ")" -eq 2 ]'
+config set output_quality 90
+check "same value again: says so" 'grep -q "already 90" "$WORK/stdout"'
+check "same value again: backup kept" 'cmp -s "$CONFIG_DIR/preset/preset.json" "$PRESET.bak"'
+T="$WORK/config-run"; mkdir -p "$T/in"; echo p > "$T/in/p.png"; : > "$MAGICK_ARGS"
+config set output_ext webp; config set dst_dir_path "$T/out"
+run -i "$T/in"; status=$?
+check "a run uses the new values" '[ $status -eq 0 ] && grep -q -e "-quality 90 " "$MAGICK_ARGS" && [ -f "$T/out/p.webp" ]'
+config set video_process_toggle off; check "off is false" 'grep -q "\"video_process_toggle\":false," "$PRESET"'
+config set VIDEO_ENGINE FFmpeg; check "names in any case" 'grep -q "\"video_engine\":\"ffmpeg\"," "$PRESET"'
+config set parallel_jobs auto; check "auto is 0" 'grep -q "\"parallel_jobs\":0" "$PRESET"'
+
+echo "config set refuses what a run could not use"
+config_home refuse
+cp "$PRESET" "$WORK/before"; cp "$SETTINGS" "$WORK/before-settings"
+refused=0
+for try in "output_quality 101" "output_quality -1" "output_quality 8.5" "output_quality 0x10" "output_quality 90%" \
+    "output_quality auto" "output_quality" "video_engine vlc" "video_engine handbrake,ffmpeg" "output_ext exe" \
+    "bit_depth 9" "video_process_toggle maybe" "software_quality nan" "max_frame_rate 1e2" "jobs 0" "jobs 17" \
+    "log_filename a/b" "log_filename .." "default_preset_path missing.json" "custom_log_file_path $PRESET" \
+    "output_quality 80 90" "no_such_setting 1"; do
+    config set $try; [ $? -eq 2 ] && refused=$((refused + 1)) || echo "  accepted: $try"
+done
+check "each refused with exit status 2" '[ $refused -eq 22 ]'
+config set log_filename ""; check "empty name refused" '[ $? -eq 2 ]'
+config set src_dir_path "$(printf 'a\377b')"; check "broken UTF-8 refused" '[ $? -eq 2 ]'
+check "files unchanged, no backups" 'cmp -s "$PRESET" "$WORK/before" && cmp -s "$SETTINGS" "$WORK/before-settings" && [ ! -e "$PRESET.bak" ] && [ ! -e "$SETTINGS.bak" ]'
+config set output_quality 101
+check "says what is allowed" 'grep -q "use 0-100" "$WORK/stderr"'
+config set quality 90
+check "suggests close names" 'grep -q "Did you mean: output_quality" "$WORK/stderr"'
+config set outptu_qualty 90
+check "suggests despite typing errors" 'grep -q "Did you mean: output_quality" "$WORK/stderr"'
+config set src_dir_path /a b
+check "unquoted spaces explained" 'grep -q "in quotes" "$WORK/stderr"'
+config frobnicate; check "unknown command: status 2" '[ $? -eq 2 ]'
+config set -p preset src_dir_path /a; check "settings.json value with -p refused" '[ $? -eq 2 ]'
+config set output_quality 90 -p ../../x; check "preset name with / refused" '[ $? -eq 2 ]'
+
+echo "config set stores any path"
+config_home paths
+T="$WORK/config paths"; mkdir -p "$T/사진 \"새\" \\폴더" "$HOME/in home"
+config set src_dir_path "$T/사진 \"새\" \\폴더"; status=$?
+check "quotes, backslash and Korean" '[ $status -eq 0 ] && value_is src_dir_path "$T/사진 \"새\" \\폴더"'
+echo x > "$T/사진 \"새\" \\폴더/x.txt"; run -o "$WORK/config-paths-out"
+check "a run finds it" '[ -f "$WORK/config-paths-out/x.txt" ]'
+config set src_dir_path "~/in home"; check "quoted ~ expanded" 'value_is src_dir_path "$HOME/in home"'
+here=$(cd "$T" && pwd -P)
+(cd "$T" && config set src_dir_path ./sub/x)
+check "relative path made absolute" 'value_is src_dir_path "$here/sub/x"'
+check "missing folder noted" 'grep -q "does not exist" "$WORK/stdout"'
+config set src_dir_path ""; check "emptied" 'value_is src_dir_path "" && cmp -s "$SETTINGS" "$CONFIG_DIR/settings.json"'
+echo '{"image_process":{"output_ext":".png"}}' > "$T/own.json"
+(cd "$T" && config set default_preset_path own.json)
+check "preset from the current folder" 'value_is default_preset_path "$here/own.json" && value_is output_ext .png'
+config unset default_preset_path
+check "unset puts the default back" 'value_is default_preset_path .config/incoming/preset/preset.json'
+echo '{"a":' > "$T/broken.json"
+config set HandBrake_presets_path "$T/broken.json"; check "broken preset refused" '[ $? -eq 2 ]'
+
+echo "config set adds missing settings and keeps the layout"
+config_home layout
+config set parallel_jobs 4
+check "new line in the style of its neighbours" 'grep -q "^    \"parallel_jobs\":4$" "$PRESET" && [ "$(changed_lines "$CONFIG_DIR/preset/preset.json" "$PRESET")" -eq 2 ]'
+config unset parallel_jobs
+check "unset removes it without a trace" 'cmp -s "$CONFIG_DIR/preset/preset.json" "$PRESET"'
+config unset codec; config unset audio_bitrate; config unset process_hidden_files_toggle
+check "first, last and top-level members removed" '! grep -Eq "\"codec\"|audio_bitrate|hidden_files" "$PRESET" && value_is audio_bitrate 320'
+config unset codec
+check "unset twice: nothing to do" '[ $? -eq 0 ] && grep -q "is not set" "$WORK/stdout"'
+printf '{\r\n\t"image_process": {\r\n\t\t"output_ext": ".jpg"\r\n\t}\r\n}\r\n' > "$PRESET"
+config set output_quality 70
+printf '{\r\n\t"image_process": {\r\n\t\t"output_ext": ".jpg",\r\n\t\t"output_quality": 70\r\n\t}\r\n}\r\n' > "$WORK/expected"
+check "tabs, CRLF and spacing followed" 'cmp -s "$WORK/expected" "$PRESET"'
+printf '{}' > "$PRESET"
+config set parallel_encoding.jobs 5; config set parallel_encoding.mode fixed; config set codec h264; config set video_engine ffmpeg
+printf '{"video_process":{"parallel_encoding":{"jobs":5,"mode":"fixed"},"ffmpeg":{"codec":"h264"},"video_engine":"ffmpeg"}}' > "$WORK/expected"
+check "missing objects created" 'cmp -s "$WORK/expected" "$PRESET"'
+printf '\357\273\277{"mine":{"jobs":1},"parallel_encoding":{"jobs":2},"jobs":3}' > "$PRESET"
+config set jobs 7
+check "the value a run reads is the one changed" 'grep -q "{\"mine\":{\"jobs\":1},\"parallel_encoding\":{\"jobs\":7},\"jobs\":3}" "$PRESET"'
+echo '{"output_quality":10,"image_process":{"output_quality":20,"output_quality":30}}' > "$PRESET"
+config unset output_quality
+check "unset removes duplicates" '[ "$(cat "$PRESET")" = "{\"output_quality\":10,\"image_process\":{}}" ]'
+echo '{"HandBrake_hw_decoding":false}' > "$PRESET"
+check "older name read" 'value_is hardware_decoding false'
+config unset hardware_decoding
+check "older name unset too" 'value_is hardware_decoding true && [ "$(cat "$PRESET")" = "{}" ]'
+
+echo "config with a preset of its own (-p)"
+config_home own
+echo '{"image_process":{"output_ext":".png"}}' > "$HOME/.config/incoming/preset/travel.json"
+config set output_quality 60 -p travel; status=$?
+check "written to that preset only" '[ $status -eq 0 ] && cmp -s "$PRESET" "$CONFIG_DIR/preset/preset.json" && grep -q "\"output_quality\":60" "$HOME/.config/incoming/preset/travel.json"'
+check "its value is used with -p" '[ "$("$BIN" config get output_quality -p travel)" = 60 ] && value_is output_quality 85'
+check "others come from the default preset" '[ "$("$BIN" config get codec -p travel)" = h265 ]'
+config get output_quality -p nowhere; check "missing preset: status 1" '[ $? -eq 1 ]'
+
+echo "config leaves damaged and protected files alone"
+config_home damaged
+printf '{\n"image_process":{"output_quality":85,}\n}' > "$PRESET"; cp "$PRESET" "$WORK/before"
+config set output_quality 90; status=$?
+check "invalid JSON: status 1 and its line" '[ $status -eq 1 ] && grep -q "line 2" "$WORK/stderr"'
+check "invalid JSON: unchanged" 'cmp -s "$PRESET" "$WORK/before" && [ ! -e "$PRESET.bak" ]'
+config list; status=$?
+check "list still shows settings.json" '[ $status -eq 1 ] && grep -q "src_dir_path" "$WORK/stdout"'
+printf '{"image_process":{"output_quality":85}}\0tail' > "$PRESET"; cp "$PRESET" "$WORK/before"
+config set output_quality 90; status=$?
+check "text after a NUL byte is not lost" '[ $status -eq 1 ] && cmp -s "$PRESET" "$WORK/before"'
+echo '{"image_process":[1]}' > "$PRESET"
+config set output_quality 90; check "wrong kind of section: status 1" '[ $? -eq 1 ] && [ "$(cat "$PRESET")" = "{\"image_process\":[1]}" ]'
+echo '{"image_process":{"output_quality":500,"output_ext":".jpg"}}' > "$PRESET"
+config get output_quality; check "invalid value: default used and said" 'grep -qx 85 "$WORK/stdout" && grep -q "Warning: output_quality" "$WORK/stderr"'
+config set output_quality 80; check "invalid value can be repaired" 'value_is output_quality 80'
+cp "$PRESET" "$WORK/before"; cp "$PRESET.bak" "$WORK/before-backup"
+(trap '' XFSZ; ulimit -f 0; "$BIN" config set output_quality 10 >/dev/null 2>&1); status=$?
+check "failed write: status 1, nothing changed or left" '[ $status -eq 1 ] && cmp -s "$PRESET" "$WORK/before" && cmp -s "$PRESET.bak" "$WORK/before-backup" && [ "$(ls -A "$HOME/.config/incoming/preset" | wc -l | tr -d " ")" -eq 2 ]'
+if [ "$(id -u)" -ne 0 ]; then
+    chmod 400 "$PRESET"
+    config set output_quality 10; check "read-only file: refused" '[ $? -eq 1 ] && cmp -s "$PRESET" "$WORK/before"'
+fi
+rm "$SETTINGS"; config set output_quality 10; check "no settings.json: status 1" '[ $? -eq 1 ]'
+
+echo "config follows links and allows several changes at once"
+config_home linked
+mkdir "$WORK/dotfiles"; mv "$PRESET" "$WORK/dotfiles/p.json"; ln -s "$WORK/dotfiles/p.json" "$PRESET"
+config set output_quality 91
+check "link kept, its target changed" '[ -L "$PRESET" ] && grep -q "\"output_quality\":91" "$WORK/dotfiles/p.json"'
+for pair in "output_quality 11" "parallel_jobs 5" "jobs 6" "max_jobs 7" "encode_engines 1" "codec h264" \
+    "max_width 1920" "max_height 1080" "audio_bitrate 256" "output_ext png" "subtitles on" "deinterlace on"; do
+    "$BIN" config set $pair >/dev/null 2>&1 &
+done
+wait
+check "none of twelve parallel changes lost" 'value_is output_quality 11 && value_is parallel_jobs 5 && value_is jobs 6 && value_is max_jobs 7 && value_is encode_engines 1 && value_is codec h264 && value_is max_width 1920 && value_is max_height 1080 && value_is audio_bitrate 256 && value_is output_ext .png && value_is subtitles true && value_is deinterlace true'
+
+echo "config says when a change has no effect yet"
+config_home notes
+config set jobs 4; check "jobs needs fixed mode" 'grep -q "Note: used when parallel_encoding.mode is fixed" "$WORK/stdout"'
+config set codec av1; check "av1 needs another speed" 'grep -q "Note: av1 needs a number" "$WORK/stdout"'
+config set max_width 1280; check "ffmpeg settings need the engine" 'grep -q "Note: used when video_engine is ffmpeg" "$WORK/stdout"'
+config --help; check "help" '[ $? -eq 0 ] && grep -q "config set output_quality 90" "$WORK/stdout"'
 
 echo
 echo "passed: $PASS, failed: $FAIL"

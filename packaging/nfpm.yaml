@@ -1,0 +1,77 @@
+# Linux packages (deb, rpm, apk, Arch), built by packaging/build.sh with nFPM:
+# https://nfpm.goreleaser.com/docs/configuration/
+name: incoming
+arch: ${PKG_ARCH}
+platform: linux
+version: ${PKG_VERSION}
+release: 1
+section: utils
+priority: optional
+maintainer: Week End Manufacture <https://github.com/week-end-manufacture>
+vendor: Week End Manufacture
+homepage: https://github.com/week-end-manufacture/incoming
+license: MIT
+description: |-
+  Convert images and videos, extract archives, and organize files.
+  incoming scans a folder, converts images with ImageMagick and videos with
+  HandBrake, extracts ZIP, RAR and 7z archives, and copies everything else.
+
+contents:
+  - src: ${PKG_BINARY}
+    dst: /usr/bin/incoming
+    expand: true
+    file_info:
+      mode: 0755
+  - src: src/config/
+    dst: /usr/share/incoming/config
+    type: tree
+  - src: README.md
+    dst: /usr/share/doc/incoming/README.md
+  - src: LICENSE
+    dst: /usr/share/doc/incoming/LICENSE
+
+scripts:
+  postinstall: packaging/postinstall.sh
+
+# The program itself is statically linked and needs no library. The converters
+# are only recommended where the format allows it, so a system without
+# HandBrake (or one that only sorts files) can still install the package.
+overrides:
+  deb:
+    recommends:
+      - imagemagick
+      - handbrake-cli
+      - ffmpeg
+      - unzip
+      - 7zip | p7zip-full
+    suggests:
+      - unrar | 7zip-rar
+      - libimage-exiftool-perl
+      - xdg-utils
+  rpm:
+    recommends:
+      - ImageMagick
+      - HandBrake-cli
+      - /usr/bin/ffprobe
+      - unzip
+      - /usr/bin/7z
+    suggests:
+      - unrar
+      - perl-Image-ExifTool
+      - xdg-utils
+  # apk and pacman have no "recommended" packages.
+  apk:
+    depends:
+      - imagemagick
+      - imagemagick-jpeg
+      - imagemagick-tiff
+      - ffmpeg
+      - unzip
+      - 7zip
+  archlinux:
+    depends:
+      - imagemagick
+      - handbrake-cli
+      - ffmpeg
+      - unzip
+      - 7zip

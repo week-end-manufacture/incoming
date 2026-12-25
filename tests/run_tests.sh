@@ -1038,6 +1038,197 @@ check "new log readable by owner only" 'ls -l "$HOME/.config/log/incoming.log" |
 check "reports readable by owner only" '[ -z "$(ls -l "$HOME/.config/log" | grep "report_" | grep -v "^-rw-------")" ]'
 check "two runs in one second keep both reports" '[ "$(ls "$HOME/.config/log" | grep -c "^report_")" -eq 2 ]'
 
+# --- incoming config --------------------------------------------------------
+# config_home NAME : a home with the settings incoming ships with
+config_home() {
+    HOME="$WORK/home-config-$1"
+    export HOME
+    mkdir -p "$HOME/.config/incoming"
+    cp -R "$CONFIG_DIR"/* "$HOME/.config/incoming/"
+    SETTINGS="$HOME/.config/incoming/settings.json"
+    PRESET="$HOME/.config/incoming/preset/preset.json"
+}
+config() { "$BIN" config "$@" </dev/null >"$WORK/stdout" 2>"$WORK/stderr"; }
+value_is() { [ "$("$BIN" config get "$1" 2>/dev/null)" = "$2" ]; }
+# How many lines differ from the shipped file
+changed_lines() { diff "$1" "$2" | grep -c '^>'; }
+
+echo "config list and get show the shipped settings"
+config_home list
+config list; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "both files named" 'grep -q "^$SETTINGS" "$WORK/stdout" && grep -q "^$PRESET" "$WORK/stdout"'
+check "value and limits shown" 'grep -q "output_quality  *85 .*(0-100)" "$WORK/stdout"'
+check "every shipped value is valid" '[ ! -s "$WORK/stderr" ]'
+check "only parallel_jobs is a default" '[ "$(grep -c "(default)" "$WORK/stdout")" -eq 1 ]'
+cp "$WORK/stdout" "$WORK/list"; config
+check "list is what config alone does" 'cmp -s "$WORK/list" "$WORK/stdout"'
+check "get by key" 'value_is output_quality 85'
+check "get by full name" 'value_is video_process.parallel_encoding.max_jobs 8'
+check "get in any case" 'value_is handbrake_presets_path .config/incoming/handbrake_preset.json'
+check "files untouched by reading" 'cmp -s "$CONFIG_DIR/preset/preset.json" "$PRESET" && [ ! -e "$PRESET.bak" ]'
+# Setting each value to itself changes nothing, so each name and value is understood.
+same=0; total=0
+for key in $(awk '$1 ~ /^[A-Za-z]/ && !/^The / {print $1}' "$WORK/list"); do
+    total=$((total + 1))
+    value=$("$BIN" config get "$key")
+    [ -n "$value" ] || { same=$((same + 1)); continue; }
+    config set "$key" "$value" && value_is "$key" "$value" && same=$((same + 1))
+done
+check "all settings accept their own value ($same of $total)" '[ $total -gt 30 ] && [ $same -eq $total ]'
+
+echo "config set changes one value and nothing else"
+config_home set
+chmod 640 "$PRESET"
+config set output_quality 90; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "old and new value shown" 'grep -q "output_quality: 85 -> 90" "$WORK/stdout"'
+sed 's/"output_quality":85/"output_quality":90/' "$CONFIG_DIR/preset/preset.json" > "$WORK/expected"
+check "rest of the file is byte for byte the same" 'cmp -s "$WORK/expected" "$PRESET"'
+check "previous version kept" 'cmp -s "$CONFIG_DIR/preset/preset.json" "$PRESET.bak"'
+check "permissions kept" 'ls -l "$PRESET" | grep -q "^-rw-r-----"'
+check "no temporary file left" '[ "$(ls -A "$HOME/.config/incoming/preset" | wc -l | tr -d " ")" -eq 2 ]'
+config set output_quality 90
+check "same value again: says so" 'grep -q "already 90" "$WORK/stdout"'
+check "same value again: backup kept" 'cmp -s "$CONFIG_DIR/preset/preset.json" "$PRESET.bak"'
+T="$WORK/config-run"; mkdir -p "$T/in"; echo p > "$T/in/p.png"; : > "$MAGICK_ARGS"
+config set output_ext webp; config set dst_dir_path "$T/out"
+run -i "$T/in"; status=$?
+check "a run uses the new values" '[ $status -eq 0 ] && grep -q -e "-quality 90 " "$MAGICK_ARGS" && [ -f "$T/out/p.webp" ]'
+config set video_process_toggle off; check "off is false" 'grep -q "\"video_process_toggle\":false," "$PRESET"'
+config set VIDEO_ENGINE FFmpeg; check "names in any case" 'grep -q "\"video_engine\":\"ffmpeg\"," "$PRESET"'
+config set parallel_jobs auto; check "auto is 0" 'grep -q "\"parallel_jobs\":0" "$PRESET"'
+
+echo "config set refuses what a run could not use"
+config_home refuse
+cp "$PRESET" "$WORK/before"; cp "$SETTINGS" "$WORK/before-settings"
+refused=0
+for try in "output_quality 101" "output_quality -1" "output_quality 8.5" "output_quality 0x10" "output_quality 90%" \
+    "output_quality auto" "output_quality" "video_engine vlc" "video_engine handbrake,ffmpeg" "output_ext exe" \
+    "bit_depth 9" "video_process_toggle maybe" "software_quality nan" "max_frame_rate 1e2" "jobs 0" "jobs 17" \
+    "log_filename a/b" "log_filename .." "default_preset_path missing.json" "custom_log_file_path $PRESET" \
+    "output_quality 80 90" "no_such_setting 1"; do
+    config set $try; [ $? -eq 2 ] && refused=$((refused + 1)) || echo "  accepted: $try"
+done
+check "each refused with exit status 2" '[ $refused -eq 22 ]'
+config set log_filename ""; check "empty name refused" '[ $? -eq 2 ]'
+config set src_dir_path "$(printf 'a\377b')"; check "broken UTF-8 refused" '[ $? -eq 2 ]'
+check "files unchanged, no backups" 'cmp -s "$PRESET" "$WORK/before" && cmp -s "$SETTINGS" "$WORK/before-settings" && [ ! -e "$PRESET.bak" ] && [ ! -e "$SETTINGS.bak" ]'
+config set output_quality 101
+check "says what is allowed" 'grep -q "use 0-100" "$WORK/stderr"'
+config set quality 90
+check "suggests close names" 'grep -q "Did you mean: output_quality" "$WORK/stderr"'
+config set outptu_qualty 90
+check "suggests despite typing errors" 'grep -q "Did you mean: output_quality" "$WORK/stderr"'
+config set src_dir_path /a b
+check "unquoted spaces explained" 'grep -q "in quotes" "$WORK/stderr"'
+config frobnicate; check "unknown command: status 2" '[ $? -eq 2 ]'
+config set -p preset src_dir_path /a; check "settings.json value with -p refused" '[ $? -eq 2 ]'
+config set output_quality 90 -p ../../x; check "preset name with / refused" '[ $? -eq 2 ]'
+
+echo "config set stores any path"
+config_home paths
+T="$WORK/config paths"; mkdir -p "$T/사진 \"새\" \\폴더" "$HOME/in home"
+config set src_dir_path "$T/사진 \"새\" \\폴더"; status=$?
+check "quotes, backslash and Korean" '[ $status -eq 0 ] && value_is src_dir_path "$T/사진 \"새\" \\폴더"'
+echo x > "$T/사진 \"새\" \\폴더/x.txt"; run -o "$WORK/config-paths-out"
+check "a run finds it" '[ -f "$WORK/config-paths-out/x.txt" ]'
+config set src_dir_path "~/in home"; check "quoted ~ expanded" 'value_is src_dir_path "$HOME/in home"'
+here=$(cd "$T" && pwd -P)
+(cd "$T" && config set src_dir_path ./sub/x)
+check "relative path made absolute" 'value_is src_dir_path "$here/sub/x"'
+check "missing folder noted" 'grep -q "does not exist" "$WORK/stdout"'
+config set src_dir_path ""; check "emptied" 'value_is src_dir_path "" && cmp -s "$SETTINGS" "$CONFIG_DIR/settings.json"'
+echo '{"image_process":{"output_ext":".png"}}' > "$T/own.json"
+(cd "$T" && config set default_preset_path own.json)
+check "preset from the current folder" 'value_is default_preset_path "$here/own.json" && value_is output_ext .png'
+config unset default_preset_path
+check "unset puts the default back" 'value_is default_preset_path .config/incoming/preset/preset.json'
+echo '{"a":' > "$T/broken.json"
+config set HandBrake_presets_path "$T/broken.json"; check "broken preset refused" '[ $? -eq 2 ]'
+
+echo "config set adds missing settings and keeps the layout"
+config_home layout
+config set parallel_jobs 4
+check "new line in the style of its neighbours" 'grep -q "^    \"parallel_jobs\":4$" "$PRESET" && [ "$(changed_lines "$CONFIG_DIR/preset/preset.json" "$PRESET")" -eq 2 ]'
+config unset parallel_jobs
+check "unset removes it without a trace" 'cmp -s "$CONFIG_DIR/preset/preset.json" "$PRESET"'
+config unset codec; config unset audio_bitrate; config unset process_hidden_files_toggle
+check "first, last and top-level members removed" '! grep -Eq "\"codec\"|audio_bitrate|hidden_files" "$PRESET" && value_is audio_bitrate 320'
+config unset codec
+check "unset twice: nothing to do" '[ $? -eq 0 ] && grep -q "is not set" "$WORK/stdout"'
+printf '{\r\n\t"image_process": {\r\n\t\t"output_ext": ".jpg"\r\n\t}\r\n}\r\n' > "$PRESET"
+config set output_quality 70
+printf '{\r\n\t"image_process": {\r\n\t\t"output_ext": ".jpg",\r\n\t\t"output_quality": 70\r\n\t}\r\n}\r\n' > "$WORK/expected"
+check "tabs, CRLF and spacing followed" 'cmp -s "$WORK/expected" "$PRESET"'
+printf '{}' > "$PRESET"
+config set parallel_encoding.jobs 5; config set parallel_encoding.mode fixed; config set codec h264; config set video_engine ffmpeg
+printf '{"video_process":{"parallel_encoding":{"jobs":5,"mode":"fixed"},"ffmpeg":{"codec":"h264"},"video_engine":"ffmpeg"}}' > "$WORK/expected"
+check "missing objects created" 'cmp -s "$WORK/expected" "$PRESET"'
+printf '\357\273\277{"mine":{"jobs":1},"parallel_encoding":{"jobs":2},"jobs":3}' > "$PRESET"
+config set jobs 7
+check "the value a run reads is the one changed" 'grep -q "{\"mine\":{\"jobs\":1},\"parallel_encoding\":{\"jobs\":7},\"jobs\":3}" "$PRESET"'
+echo '{"output_quality":10,"image_process":{"output_quality":20,"output_quality":30}}' > "$PRESET"
+config unset output_quality
+check "unset removes duplicates" '[ "$(cat "$PRESET")" = "{\"output_quality\":10,\"image_process\":{}}" ]'
+echo '{"HandBrake_hw_decoding":false}' > "$PRESET"
+check "older name read" 'value_is hardware_decoding false'
+config unset hardware_decoding
+check "older name unset too" 'value_is hardware_decoding true && [ "$(cat "$PRESET")" = "{}" ]'
+
+echo "config with a preset of its own (-p)"
+config_home own
+echo '{"image_process":{"output_ext":".png"}}' > "$HOME/.config/incoming/preset/travel.json"
+config set output_quality 60 -p travel; status=$?
+check "written to that preset only" '[ $status -eq 0 ] && cmp -s "$PRESET" "$CONFIG_DIR/preset/preset.json" && grep -q "\"output_quality\":60" "$HOME/.config/incoming/preset/travel.json"'
+check "its value is used with -p" '[ "$("$BIN" config get output_quality -p travel)" = 60 ] && value_is output_quality 85'
+check "others come from the default preset" '[ "$("$BIN" config get codec -p travel)" = h265 ]'
+config get output_quality -p nowhere; check "missing preset: status 1" '[ $? -eq 1 ]'
+
+echo "config leaves damaged and protected files alone"
+config_home damaged
+printf '{\n"image_process":{"output_quality":85,}\n}' > "$PRESET"; cp "$PRESET" "$WORK/before"
+config set output_quality 90; status=$?
+check "invalid JSON: status 1 and its line" '[ $status -eq 1 ] && grep -q "line 2" "$WORK/stderr"'
+check "invalid JSON: unchanged" 'cmp -s "$PRESET" "$WORK/before" && [ ! -e "$PRESET.bak" ]'
+config list; status=$?
+check "list still shows settings.json" '[ $status -eq 1 ] && grep -q "src_dir_path" "$WORK/stdout"'
+printf '{"image_process":{"output_quality":85}}\0tail' > "$PRESET"; cp "$PRESET" "$WORK/before"
+config set output_quality 90; status=$?
+check "text after a NUL byte is not lost" '[ $status -eq 1 ] && cmp -s "$PRESET" "$WORK/before"'
+echo '{"image_process":[1]}' > "$PRESET"
+config set output_quality 90; check "wrong kind of section: status 1" '[ $? -eq 1 ] && [ "$(cat "$PRESET")" = "{\"image_process\":[1]}" ]'
+echo '{"image_process":{"output_quality":500,"output_ext":".jpg"}}' > "$PRESET"
+config get output_quality; check "invalid value: default used and said" 'grep -qx 85 "$WORK/stdout" && grep -q "Warning: output_quality" "$WORK/stderr"'
+config set output_quality 80; check "invalid value can be repaired" 'value_is output_quality 80'
+cp "$PRESET" "$WORK/before"; cp "$PRESET.bak" "$WORK/before-backup"
+(trap '' XFSZ; ulimit -f 0; "$BIN" config set output_quality 10 >/dev/null 2>&1); status=$?
+check "failed write: status 1, nothing changed or left" '[ $status -eq 1 ] && cmp -s "$PRESET" "$WORK/before" && cmp -s "$PRESET.bak" "$WORK/before-backup" && [ "$(ls -A "$HOME/.config/incoming/preset" | wc -l | tr -d " ")" -eq 2 ]'
+if [ "$(id -u)" -ne 0 ]; then
+    chmod 400 "$PRESET"
+    config set output_quality 10; check "read-only file: refused" '[ $? -eq 1 ] && cmp -s "$PRESET" "$WORK/before"'
+fi
+rm "$SETTINGS"; config set output_quality 10; check "no settings.json: status 1" '[ $? -eq 1 ]'
+
+echo "config follows links and allows several changes at once"
+config_home linked
+mkdir "$WORK/dotfiles"; mv "$PRESET" "$WORK/dotfiles/p.json"; ln -s "$WORK/dotfiles/p.json" "$PRESET"
+config set output_quality 91
+check "link kept, its target changed" '[ -L "$PRESET" ] && grep -q "\"output_quality\":91" "$WORK/dotfiles/p.json"'
+for pair in "output_quality 11" "parallel_jobs 5" "jobs 6" "max_jobs 7" "encode_engines 1" "codec h264" \
+    "max_width 1920" "max_height 1080" "audio_bitrate 256" "output_ext png" "subtitles on" "deinterlace on"; do
+    "$BIN" config set $pair >/dev/null 2>&1 &
+done
+wait
+check "none of twelve parallel changes lost" 'value_is output_quality 11 && value_is parallel_jobs 5 && value_is jobs 6 && value_is max_jobs 7 && value_is encode_engines 1 && value_is codec h264 && value_is max_width 1920 && value_is max_height 1080 && value_is audio_bitrate 256 && value_is output_ext .png && value_is subtitles true && value_is deinterlace true'
+
+echo "config says when a change has no effect yet"
+config_home notes
+config set jobs 4; check "jobs needs fixed mode" 'grep -q "Note: used when parallel_encoding.mode is fixed" "$WORK/stdout"'
+config set codec av1; check "av1 needs another speed" 'grep -q "Note: av1 needs a number" "$WORK/stdout"'
+config set max_width 1280; check "ffmpeg settings need the engine" 'grep -q "Note: used when video_engine is ffmpeg" "$WORK/stdout"'
+config --help; check "help" '[ $? -eq 0 ] && grep -q "config set output_quality 90" "$WORK/stdout"'
+
 echo
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" -eq 0 ]

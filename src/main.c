@@ -2,6 +2,7 @@
 #include "libincoming/common.h"
 #include "libincoming/banner.h"
 #include "libincoming/config.h"
+#include "libincoming/configcmd.h"
 #include "libincoming/files.h"
 #include "libincoming/handbrake.h"
 #include "libincoming/image.h"
@@ -24,6 +25,7 @@ static void print_usage(void)
 {
     printf("incoming %s - convert images and videos, extract archives\n\n", INCOMING_VERSION);
     puts("Usage: incoming [options]");
+    puts("       incoming config ...  Show or change settings; see incoming config --help");
     puts("  -i, --src_dir_path PATH  Source directory or file");
     puts("  -o, --dst_dir_path PATH  Destination directory");
     puts("  -p, --user_preset NAME   Preset in ~/.config/incoming/preset");
@@ -205,6 +207,7 @@ int main(int argc, char **argv)
     char source_parent[MAX_PATH_LEN];
     const char *source_name = NULL;
 
+    if (argc > 1 && strcmp(argv[1], "config") == 0) return run_config_command(argc - 2, argv + 2);
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
             print_version();
@@ -311,7 +314,8 @@ int main(int argc, char **argv)
     trim_trailing_slash(config.src_dir);
     trim_trailing_slash(config.dst_dir);
     if (config.src_dir[0] == '\0') {
-        log_message("ERROR", "No input given: pass -i PATH or set src_dir_path in settings.json");
+        log_message("ERROR", "No input given: pass -i PATH, or set one with: "
+                    "incoming config set src_dir_path PATH");
         fclose(log_file);
         return 2;
     }

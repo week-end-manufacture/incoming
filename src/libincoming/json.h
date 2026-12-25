@@ -14,6 +14,9 @@ typedef struct JsonValue {
     int boolean;
     struct JsonValue *child;  /* first element or member */
     struct JsonValue *next;   /* next sibling */
+    size_t key_start;         /* where the member name's opening quote is in the text */
+    size_t start;             /* where the value itself begins ... */
+    size_t end;               /* ... and the first position after it */
 } JsonValue;
 
 void json_free(JsonValue *value);

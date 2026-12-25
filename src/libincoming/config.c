@@ -3,6 +3,7 @@
 #include "encode.h"
 #include "json.h"
 #include "log.h"
+#include "paths.h"
 
 int setting_string(const JsonValue *root, const char *key, char *out, size_t out_size)
 {
@@ -174,6 +175,23 @@ int apply_preset_file(Config *config, const char *path)
     return 0;
 }
 
+/* Without settings.json nothing works, so say where the example is. */
+void suggest_example_settings(void)
+{
+    static const char *const folders[] = {
+        "/opt/homebrew/share/incoming/config", "/usr/local/share/incoming/config",
+        "/home/linuxbrew/.linuxbrew/share/incoming/config", "/usr/share/incoming/config",
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(folders) / sizeof(folders[0]); i++) {
+        if (!path_exists(folders[i])) continue;
+        fprintf(stderr, "Copy the example settings first:\n"
+                "  mkdir -p ~/.config/incoming\n  cp -Rn %s/* ~/.config/incoming/\n", folders[i]);
+        return;
+    }
+}
+
 int load_config(Config *config)
 {
     const char *home = getenv("HOME");
@@ -189,6 +207,7 @@ int load_config(Config *config)
         return -1;
     }
     if (read_json_file(settings_path, &json) != 0) {
+        if (!path_exists(settings_path)) suggest_example_settings();
         return -1;
     }
     memset(config, 0, sizeof(*config));

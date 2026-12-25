@@ -208,11 +208,13 @@ static int json_parse_number(JsonParser *parser, double *out)
     return 0;
 }
 
-static JsonValue *json_parse_value(JsonParser *parser, int depth)
+static JsonValue *json_parse_value(JsonParser *parser, int depth);
+
+/* The value at the cursor, without its place in the text. */
+static JsonValue *json_parse_bare_value(JsonParser *parser, int depth)
 {
     JsonValue *value;
 
-    json_skip_space(parser);
     if (depth > JSON_MAX_DEPTH) {
         json_fail(parser, "nested too deeply");
         return NULL;
@@ -232,8 +234,10 @@ static JsonValue *json_parse_value(JsonParser *parser, int depth)
         }
         for (;;) {
             char *key = NULL;
+            size_t key_start;
             JsonValue *element;
             json_skip_space(parser);
+            key_start = (size_t)(parser->cursor - parser->start);
             if (close == '}') {
                 if (*parser->cursor != '"' ||
                     json_parse_string(parser, &key) != 0) {
@@ -257,6 +261,7 @@ static JsonValue *json_parse_value(JsonParser *parser, int depth)
                 return NULL;
             }
             element->key = key;
+            element->key_start = key_start;
             *tail = element;
             tail = &element->next;
             json_skip_space(parser);
@@ -306,6 +311,21 @@ static JsonValue *json_parse_value(JsonParser *parser, int depth)
         }
         return value;
     }
+}
+
+static JsonValue *json_parse_value(JsonParser *parser, int depth)
+{
+    JsonValue *value;
+    size_t start;
+
+    json_skip_space(parser);
+    start = (size_t)(parser->cursor - parser->start);
+    value = json_parse_bare_value(parser, depth);
+    if (value != NULL) {
+        value->start = start;
+        value->end = (size_t)(parser->cursor - parser->start);
+    }
+    return value;
 }
 
 /*

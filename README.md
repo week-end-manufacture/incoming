@@ -63,6 +63,7 @@ Notes on speed and hardware:
   memory, size and time limits stop oversized or crafted images
 - Convert videos with HandBrakeCLI and a HandBrake preset, or with ffmpeg alone
 - Extract ZIP, RAR, and 7z archives
+- Show and change settings with `incoming config`, checked before they are saved
 - Copy files with unknown extensions without conversion
 - Configure output extensions and image quality
 - Preview the output structure with `--dummy`
@@ -308,13 +309,48 @@ Minimal example:
 If `default_preset_path` starts with `/`, it is treated as an absolute path.
 Otherwise, `$HOME` is prepended.
 
+### Change Settings from the Command Line
+
+`incoming config` shows and changes the settings below without opening the
+JSON files:
+
+```sh
+incoming config list                       # every setting, its value and what it accepts
+incoming config get output_quality         # the value a run would use
+incoming config set output_quality 90
+incoming config set video_engine ffmpeg
+incoming config set src_dir_path "/Users/you/My Photos"
+incoming config unset output_quality       # back to the default
+incoming config set output_quality 60 -p travel   # in preset/travel.json
+```
+
+- incoming finds the right file itself: `settings.json`, the preset in
+  `default_preset_path`, or with `-p NAME` that preset.
+- A setting can be named by its key alone (`jobs`) or with the objects around
+  it (`parallel_encoding.jobs`). An unknown name gets suggestions.
+- A value that a run could not use is refused, and the message says what is
+  allowed. Switches take `true`/`false`, `on`/`off` or `yes`/`no`.
+- Only the named setting changes. Order, spacing and keys incoming does not
+  know stay as they are.
+- The new file replaces the old one in one step, so a crash or a full disk
+  never leaves half a file. The version before the change is kept next to it,
+  as `settings.json.bak` or `<preset>.json.bak`; copy it back to undo the last
+  change.
+- A file that is not valid JSON is not touched; the message names the line to
+  repair.
+- A relative `src_dir_path` or `dst_dir_path` is stored as an absolute path, so
+  it means the same folder wherever incoming is started.
+
+The exit status is 0 on success, 2 for a wrong name or value, and 1 when a
+file cannot be read or written, so it can be used in scripts.
+
 ### Logging
 
 The optional `logging` settings control the log file and report destination:
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `log_filename` | string | `incoming.log` | Log filename used when no custom path is set |
+| `log_filename` | string | `ic_log.log` (example settings: `incoming.log`) | Log filename used when no custom path is set |
 | `custom_log_file_path` | string | empty | Log directory; relative paths are resolved from `$HOME`, and `log_filename` is appended |
 | `create_log_dst_dir_toggle` | boolean | `true` | Create the log directory when it does not exist |
 
@@ -505,7 +541,11 @@ new installation.
 
 ```text
 incoming [options]
+incoming config list | get KEY | set KEY VALUE | unset KEY [-p NAME]
 ```
+
+`incoming config` is described in
+[Change Settings from the Command Line](#change-settings-from-the-command-line).
 
 | Option | Description |
 | --- | --- |

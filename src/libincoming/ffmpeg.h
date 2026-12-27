@@ -15,6 +15,8 @@ typedef struct {
     char language[16];
     int channels;
     int sample_rate;
+    double duration;       /* seconds, as the file states it; 0: unknown */
+    double frames;         /* 0: the file does not say */
 } MediaTrack;
 
 /* What ffprobe says about a source file. */
@@ -60,6 +62,7 @@ const char *ffmpeg_video_encoder(const char *encoder);
 int ffmpeg_has_encoder(const FfmpegBuild *build, const char *name);
 int probe_media(const char *path, MediaInfo *info, int seconds);
 void expected_picture(const EncodeSettings *settings, const MediaInfo *info, Picture *picture);
+double copied_audio_gaps(const EncodeSettings *settings, const MediaInfo *info);
 int limits_frame_rate(const EncodeSettings *settings, const MediaInfo *info);
 void build_ffmpeg_command(ArgList *command, const EncodeSettings *settings,
                           const FfmpegBuild *build, const MediaInfo *info,

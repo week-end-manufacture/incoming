@@ -799,12 +799,14 @@ printf 'frame=10\nfps=100.0\nout_time_us=%s\nprogress=end\n' "$seconds"
 EOF
 # ffprobe: the description in $FFPROBE_JSON, after $FFPROBE_SLEEP seconds, or
 # the duration of a finished file. $FFPROBE_JSON_OUT describes .mp4 files
-# instead, and with FFPROBE_HANG set a .mov file gets no answer.
+# instead, $FFPROBE_JSON_GAP sources named gap*, and with FFPROBE_HANG set a
+# .mov file gets no answer.
 cat > "$FFBIN/ffprobe" <<'EOF'
 #!/bin/sh
 [ -n "${FFPROBE_SLEEP:-}" ] && sleep "$FFPROBE_SLEEP"
 case "$*" in
 *" json "*.mp4) cat "${FFPROBE_JSON_OUT:-$FFPROBE_JSON}" ;;
+*" json "*/gap*) cat "$FFPROBE_JSON_GAP" ;;
 *" json "*) [ -n "${FFPROBE_HANG:-}" ] && exec sleep 60; cat "$FFPROBE_JSON" ;;
 *short*.mp4) echo 2.0 ;;
 *) echo 10.0 ;;
@@ -959,6 +961,36 @@ cp "$FFBIN/ffmpeg" "$FFBIN/ffprobe" "$T/bin/"
 reset_handbrake_log; : > "$FFMPEG_ARGS"
 (PATH="$T/bin"; export PATH FFPROBE_JSON; run -i "$T/in" -o "$T/o2"); status=$?
 check "ffmpeg used, with the HandBrake preset" '[ $status -eq 0 ] && used_ffmpeg "$T/o2" && has_args "-c:v libx264 .*-crf 21.5 " && log_has "not installed; using ffmpeg"'
+
+echo "HandBrake engine: ffmpeg converts videos whose audio has gaps"
+new_home audiogap; hb_preset; FFPROBE_JSON="$WORK/plain.json"
+T="$WORK/audiogap"; mkdir -p "$T/in"; echo v > "$T/in/gap.mov"; echo v > "$T/in/c.mov"
+FFPROBE_JSON_GAP="$WORK/gap.json"; export FFPROBE_JSON_GAP
+# gap_audio PROFILE SECONDS FRAMES : a 48 kHz AAC track that claims SECONDS but holds FRAMES
+gap_audio() {
+    probe_json "$(video_stream 1920 1080 30/1),{\"index\":1,\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"$1\",\"channels\":2,\"sample_rate\":\"48000\",\"duration\":\"$2\",\"nb_frames\":\"$3\"}" "$FFPROBE_JSON_GAP"
+}
+gap_audio LC 312.0 14063
+run_ffmpeg -i "$T/in" -o "$T/o1"; status=$?
+check "exit status 0, both converted" '[ $status -eq 0 ] && [ -f "$T/o1/gap.mp4" ] && [ -f "$T/o1/c.mp4" ]'
+check "gaps: converted with ffmpeg, audio copied" 'has_args "/gap.mov .*-c:a:0 copy " && ! grep -q "/gap.mov" "$WORK/handbrake.args"'
+check "gaps: HandBrake preset applies" 'has_args "-c:v libx264 .*-crf 21.5 "'
+check "gaps: says why" 'log_has "gap.mov. has gaps of 12.0 s in its audio.*ffmpeg"'
+check "no gaps: still HandBrake" 'grep -q "/c.mov" "$WORK/handbrake.args" && ! has_args "/c.mov"'
+gap_audio LC 300.0 14060
+run_ffmpeg -i "$T/in" -o "$T/o2"
+check "a few frames less are no gap" '[ ! -s "$FFMPEG_ARGS" ]'
+gap_audio HE-AAC 300.0 7032
+run_ffmpeg -i "$T/in" -o "$T/o3"
+check "HE-AAC frames are twice as long" '[ ! -s "$FFMPEG_ARGS" ]'
+gap_audio LC 312.0 14063
+(FFMPEG_NO=libx264; export FFMPEG_NO; run_ffmpeg -i "$T/in/gap.mov" -o "$T/o4"); status=$?
+check "ffmpeg cannot convert: HandBrake does, with a warning" \
+    '[ $status -eq 0 ] && [ -f "$T/o4/gap.mp4" ] && [ -s "$WORK/handbrake.args" ] && log_has "sound .*may not match its picture"'
+sed 's/"AudioEncoder":"copy:aac"/"AudioEncoder":"av_aac"/' "$HOME/.config/incoming/handbrake_preset.json" > "$WORK/hb.new"
+cp "$WORK/hb.new" "$HOME/.config/incoming/handbrake_preset.json"
+run_ffmpeg -i "$T/in/gap.mov" -o "$T/o5"
+check "audio not copied: HandBrake keeps the gaps itself" '[ ! -s "$FFMPEG_ARGS" ] && [ -s "$WORK/handbrake.args" ]'
 
 echo "ffmpeg engine: failures keep the source"
 new_home fffail; hb_preset

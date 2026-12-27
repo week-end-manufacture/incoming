@@ -25,12 +25,22 @@ mkdir -p "$FAKEBIN"
 # OUT, or fail on demand. The input must carry an explicit decoder prefix.
 # Each call appends its name and arguments to $MAGICK_ARGS; with
 # FAKE_NO_MAGICK set, magick behaves as if it were not installed. Like the
-# other fakes, it only tells its version when asked for it.
+# other fakes, it only tells its version when asked for it. The output is as
+# large as the source, but twice as large for grow* and half for shrink*.
+# pagesN* gives N files like a TIFF with N pages, the last one empty for
+# pagesNempty* and an error after them for pagesNbroken*.
+# identify prints $IDENTIFY_OUT, or fails when that is "fail".
 cat > "$FAKEBIN/magick" <<'EOF'
 #!/bin/sh
 name=${0##*/}
 [ "$name" = magick ] && [ -n "${FAKE_NO_MAGICK:-}" ] && exit 127
 [ "$1" = -version ] && { echo "Version: ImageMagick 7.1.2-3 Q16-HDRI x86_64 23340 https://imagemagick.org"; exit 0; }
+[ "$name" = magick ] && [ "$1" = identify ] && name=identify
+if [ "$name" = identify ]; then
+    printf '%s\n' "$*" >> "${IDENTIFY_ARGS:-/dev/null}"
+    [ "${IDENTIFY_OUT:-}" = fail ] && exit 1
+    printf "${IDENTIFY_OUT:-4032 3024\\n4032 3024\\n}"; exit 0
+fi
 echo "$name $*" >> "${MAGICK_ARGS:-/dev/null}"
 # MAGICK_SLEEP keeps each conversion busy; how many run at once is appended
 # to $MAGICK_RUNNING.count.
@@ -40,14 +50,28 @@ if [ -n "${MAGICK_SLEEP:-}" ]; then
     sleep "$MAGICK_SLEEP"; rm -f "$MAGICK_RUNNING/$$"
 fi
 src=
-for arg; do case "$arg" in *:*) src=$arg; break ;; esac; done
+for arg; do case "$arg" in tiff:ignore-layers=true) ;; *:*) src=$arg; break ;; esac; done
 [ -n "$src" ] || { echo "no decoder prefix" >&2; exit 2; }
 src=${src#*:}
 for out; do :; done
-case "${src##*/}" in broken*) printf partial > "$out"; exit 1 ;; esac
+case "${src##*/}" in
+broken*) printf partial > "$out"; exit 1 ;;
+grow*) cat "$src" "$src" > "$out"; exit ;;
+pages*)
+    count=${src##*/pages}; count=${count%%[!0-9]*}; page=0
+    while [ $page -lt "$count" ]; do
+        { echo "page $page"; cat "$src"; } > "${out%.*}-$page.${out##*.}"; page=$((page + 1))
+    done
+    case "${src##*/}" in
+    *empty*) : > "${out%.*}-$((page - 1)).${out##*.}" ;;
+    *broken*) exit 1 ;;
+    esac
+    exit 0 ;;
+shrink*) head -c "$(($(wc -c < "$src") / 2))" "$src" > "$out"; exit ;;
+esac
 cp "$src" "$out"
 EOF
-cp "$FAKEBIN/magick" "$FAKEBIN/convert"
+cp "$FAKEBIN/magick" "$FAKEBIN/convert"; cp "$FAKEBIN/magick" "$FAKEBIN/identify"
 
 # HandBrakeCLI -i SRC -o OUT --preset-import-file PRESET
 # Arguments are recorded in $WORK/handbrake.args for the checks below.
@@ -1046,6 +1070,83 @@ run_ffmpeg --dummy -i "$T/many" -o "$T/dummyout"; status=$?
 check "--dummy reads no video" '[ $status -eq 0 ] && ! grep -q "ASIS" "$WORK/stdout"'
 wait $hang_pid; status=$?
 check "ffprobe hangs: given up, converted all the same" '[ $status -eq 0 ] && [ -f "$T/hang/c.mp4" ] && grep -qx "  ASIS  2.38 MB" "$T/hang.stdout"'
+
+echo "image details: a summary on screen, every image in the log and report"
+new_home images
+T="$WORK/images"; mkdir -p "$T/in/sub"
+sized "$T/in/a.jpg" 1000; sized "$T/in/sub/b.JPEG" 1000; sized "$T/in/shrink.png" 1000; sized "$T/in/c.tif" 1000
+for n in 1 2 3 4 5 6 7; do sized "$T/in/grow$n.jpg" ${n}00; done
+for jobs in 1 4; do
+    run -J $jobs -i "$T/in" -o "$T/out$jobs"; status=$?
+    check "$jobs at once: settings shown first" \
+        '[ $status -eq 0 ] && [ "$(grep -A1 -x "Image Process (total: 11, jobs: $jobs)" "$WORK/stdout" | tail -1)" = "  TOBE  JPEG | quality 85" ]'
+    check "$jobs at once: a line for each format" \
+        'shows "JPEG -> JPEG |  9 files | 4.69 KB -> 7.42 KB (+58%)" && shows "PNG -> JPEG  |  1 file  | 1000.00 B -> 500.00 B (-50%)" && shows "TIFF -> JPEG |  1 file  | 1000.00 B -> 1000.00 B (0%)"'
+    check "$jobs at once: total" 'shows "Total        | 11 files | 6.64 KB -> 8.89 KB (+34%)"'
+    check "$jobs at once: the five that grew most, and how many more" \
+        '[ "$(grep -A6 -x "  Larger than the source: 7 files" "$WORK/stdout" | sed "s/ |.*//; s/^ *//" | tr "\n" " ")" = "Larger than the source: 7 files grow7.jpg grow6.jpg grow5.jpg grow4.jpg grow3.jpg and 2 more, see the report " ]'
+    check "$jobs at once: sizes of one that grew" 'shows "  grow7.jpg | 700.00 B -> 1.37 KB (+100%)"'
+done
+check "every image in the report" '[ "$(grep -h "^Image: " "$HOME"/.config/log/report_*.txt | wc -l | tr -d " ")" -eq 22 ] && grep -qxF "Image: PNG -> JPEG | 4032x3024 | 1000.00 B -> 500.00 B (-50%)" "$HOME"/.config/log/report_*.txt'
+check "every image in the log" 'log_has "Image result .*/shrink.jpg.: PNG -> JPEG | 4032x3024 | "'
+mkdir -p "$T/two"; sized "$T/two/x.jpg" 1000; sized "$T/two/y.jpg" 1000
+run -i "$T/two" -o "$T/twoout"
+check "one format: no total, nothing larger" 'shows "JPEG -> JPEG | 2 files | 1.95 KB -> 1.95 KB (0%)" && ! grep -q "^  Total\|Larger than" "$WORK/stdout"'
+IDENTIFY_ARGS="$WORK/identify.args"; export IDENTIFY_ARGS; : > "$IDENTIFY_ARGS"
+run -i "$T/in/shrink.png" -o "$T/single"; status=$?
+check "a single image is shown itself" '[ $status -eq 0 ] && shows "PNG -> JPEG | 4032x3024 | 1000.00 B -> 500.00 B (-50%)" && ! grep -q "files |" "$WORK/stdout"'
+check "sizes read with limits and named decoders" 'grep -q -e "-limit memory 2GiB .*-ping .* png:$T/in/shrink.png jpeg:$T/single/.ic-partial-" "$IDENTIFY_ARGS"'
+(IDENTIFY_OUT='4032 3024\n3024 4032\n'; export IDENTIFY_OUT; run -i "$T/in/a.jpg" -o "$T/turned")
+check "turned upright" 'shows "JPEG -> JPEG | 4032x3024 -> 3024x4032 | 1000.00 B -> 1000.00 B (0%)"'
+(IDENTIFY_OUT='10 20\n30 40\n50 60\n'; export IDENTIFY_OUT; run -i "$T/in/c.tif" -o "$T/pages")
+check "several pages: first of the source, last of the result" 'shows "TIFF -> JPEG | 10x20 -> 50x60 | 1000.00 B -> 1000.00 B (0%)"'
+for answer in fail '10 20\n' 'what\never\n' '0 0\n0 0\n'; do
+    (IDENTIFY_OUT=$answer; export IDENTIFY_OUT; run -J 4 -i "$T/two" -o "$T/unknown"); status=$?
+    check "sizes unknown ($answer): converted all the same" \
+        '[ $status -eq 0 ] && grep -q "^Image: JPEG -> JPEG | 1000.00 B -> 1000.00 B (0%)$" "$(ls -t "$HOME"/.config/log/report_*.txt | head -1)"'
+    rm "$HOME"/.config/log/report_*.txt
+done
+mkdir -p "$T/im6"
+for tool in sh cp cat wc head; do ln -s "$(command -v $tool)" "$T/im6/$tool"; done
+cp "$FAKEBIN/convert" "$FAKEBIN/identify" "$T/im6/"
+(PATH="$T/im6"; export PATH; run -i "$T/in/shrink.png" -o "$T/im6out"); status=$?
+check "ImageMagick 6: identify" '[ $status -eq 0 ] && shows "PNG -> JPEG | 4032x3024 | 1000.00 B -> 500.00 B (-50%)"'
+mkdir -p "$T/some"; sized "$T/some/a.jpg" 1000; sized "$T/some/broken.jpg" 1000; sized "$T/some/shrink.jpg" 1000
+run -i "$T/some" -o "$T/someout"; status=$?
+check "failed images are not counted" '[ $status -eq 1 ] && shows "JPEG -> JPEG | 2 files | 1.95 KB -> 1.46 KB (-25%)"'
+run -i "$T/some/broken.jpg" -o "$T/failout"; status=$?
+check "nothing converted: no summary" '[ $status -eq 1 ] && ! grep -q -- "^  JPEG -> " "$WORK/stdout"'
+run --dummy -i "$T/in" -o "$T/dummyout"
+check "--dummy: no details" '! grep -q "TOBE\|JPEG ->" "$WORK/stdout"'
+sed 's/"output_ext":".jpg"/"output_ext":".png"/' "$HOME/.config/incoming/preset/preset.json" > "$HOME/.config/incoming/preset/png.json"
+run -p png -i "$T/two" -o "$T/pngout"
+check "a format without loss has no quality" 'shows "TOBE  PNG" && shows "JPEG -> PNG | 2 files | 1.95 KB -> 1.95 KB (0%)"'
+sed 's/"image_process_toggle":true/"image_process_toggle":false/' "$HOME/.config/incoming/preset/preset.json" > "$HOME/.config/incoming/preset/off.json"
+run -p off -i "$T/two" -o "$T/offout"
+check "image processing off: no details" '! grep -q "Image Process (\|TOBE" "$WORK/stdout"'
+
+echo "an image with several pages gives a file for each"
+new_home pages
+T="$WORK/pages"; mkdir -p "$T/in" "$T/out"
+for name in pages3.tif pages3-0.png pages12many.tif plain.jpg; do echo "$name" > "$T/in/$name"; done
+echo old > "$T/out/pages3-2.jpg"
+no_partials() { [ -z "$(find "$1" -name ".ic-partial-*")" ]; }
+for jobs in 1 4; do
+    run -J $jobs -i "$T/in" -o "$T/out$jobs"; status=$?
+    check "$jobs at once: every page written, in order" \
+        '[ $status -eq 0 ] && [ "$(head -1 "$T/out$jobs/pages3-1.jpg")" = "page 0" ] && [ "$(head -1 "$T/out$jobs/pages3-2.jpg")" = "page 1" ] && [ "$(head -1 "$T/out$jobs/pages3-3.jpg")" = "page 2" ]'
+    check "$jobs at once: numbers sort in order" '[ "$(head -1 "$T/out$jobs/pages12many-01.jpg")" = "page 0" ] && [ "$(head -1 "$T/out$jobs/pages12many-12.jpg")" = "page 11" ]'
+    check "$jobs at once: nothing mixed up or left behind" 'no_partials "$T/out$jobs" && [ "$(cat "$T/out$jobs/plain.jpg")" = plain.jpg ] && [ "$(find "$T/out$jobs" -type f | wc -l | tr -d " ")" -eq 19 ]'
+done
+run -i "$T/in/pages3.tif" -o "$T/out"; status=$?
+check "existing file kept" '[ $status -eq 0 ] && [ "$(cat "$T/out/pages3-2.jpg")" = old ] && [ "$(head -1 "$T/out/pages3-2 (1).jpg")" = "page 1" ] && [ -f "$T/out/pages3-3.jpg" ]'
+check "pages and their total size shown" 'grep -q "^  TIFF -> JPEG | 3 pages | 4032x3024 | 11.00 B -> 54.00 B (+391%)$" "$WORK/stdout"'
+check "every page in the log" 'log_has "Page 3 of .*/pages3.tif.: .*/pages3-3.jpg."'
+mkdir -p "$T/bad"; for name in pages3broken.tif pages3empty.tif pages2good.tif; do echo v > "$T/bad/$name"; done
+run -u -i "$T/bad" -o "$T/badout"; status=$?
+check "a failed page: no page of that image, source kept" \
+    '[ $status -eq 1 ] && no_partials "$T/badout" && [ "$(ls "$T/badout" | tr "\n" " ")" = "pages2good-1.jpg pages2good-2.jpg " ] && [ -f "$T/bad/pages3broken.tif" ] && [ -f "$T/bad/pages3empty.tif" ]'
+check "all pages written: source deleted" '[ ! -e "$T/bad/pages2good.tif" ]'
 
 echo "the shipped example configuration works as installed"
 HOME="$WORK/home-shipped"; export HOME

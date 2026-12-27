@@ -1,8 +1,10 @@
 #include "common.h"
 #include "image.h"
+#include "describe.h"
 #include "files.h"
 #include "items.h"
 #include "log.h"
+#include "paths.h"
 #include "process.h"
 #include "system.h"
 
@@ -14,6 +16,28 @@ static const char *const image_limits[][2] = {
     {"memory", "2GiB"}, {"map", "4GiB"}, {"disk", "16GiB"},
     {"width", "64KP"}, {"height", "64KP"}, {"area", "1GP"}, {"time", "600"},
 };
+
+/* Seconds ImageMagick gets to tell the sizes, which are only shown. */
+#define SIZES_SECONDS 10
+
+/* Add the resource limits to a command. Returns the new number of arguments. */
+static int add_image_limits(char **argv, int argc)
+{
+    size_t limit;
+
+    for (limit = 0; limit < sizeof(image_limits) / sizeof(image_limits[0]); limit++) {
+        argv[argc++] = "-limit";
+        argv[argc++] = (char *)image_limits[limit][0];
+        argv[argc++] = (char *)image_limits[limit][1];
+    }
+    return argc;
+}
+
+/* ImageMagick 6 (Debian 12, Ubuntu 24.04 and older) has convert and identify, but no magick. */
+static int has_only_convert(void)
+{
+    return !program_on_path("magick") && program_on_path("convert");
+}
 
 /*
  * The input argument for ImageMagick: the path with an explicit decoder
@@ -45,6 +69,52 @@ static int image_input_argument(const char *path, const char *extension,
     }
     written = snprintf(out, out_size, "%s:%s", coder, path);
     return written >= 0 && (size_t)written < out_size ? 0 : -1;
+}
+
+/*
+ * An image with several pages, such as a scanned TIFF, does not fit in one
+ * JPEG or PNG. ImageMagick then writes a file for each page and puts "-0",
+ * "-1", ... in front of the extension. This is such a path, with the page
+ * number at least digits long.
+ */
+static int page_path(const char *path, size_t page, int digits, char *out, size_t out_size)
+{
+    const char *extension = extension_of(path);
+    int written = snprintf(out, out_size, "%.*s-%0*zu%s", (int)(extension - path), path,
+                           digits, page, extension);
+    return written >= 0 && (size_t)written < out_size ? 0 : -1;
+}
+
+/* How many pages ImageMagick wrote instead of path itself; 0: path is one file. */
+static size_t count_pages(const char *path)
+{
+    char page[MAX_PATH_LEN];
+    size_t count = 0;
+
+    if (path_exists(path)) return 0;
+    while (page_path(path, count, 1, page, sizeof(page)) == 0 && path_exists(page)) count++;
+    return count;
+}
+
+/* Remove what a conversion wrote, whether one file or pages. */
+static void discard_image(const char *temporary_path)
+{
+    char page[MAX_PATH_LEN];
+    size_t i;
+
+    discard_output(temporary_path);
+    for (i = 0; page_path(temporary_path, i, 1, page, sizeof(page)) == 0 && path_exists(page); i++) {
+        discard_output(page);
+        if (path_exists(page)) break;
+    }
+}
+
+/* Remove the GPS data from one written file. */
+static int remove_gps_data(const char *path)
+{
+    char *argv[] = {"exiftool", "-q", "-q", "-overwrite_original",
+                    "-gps:all=", "-xmp:gps*=", (char *)path, NULL};
+    return run_process(argv);
 }
 
 /*
@@ -83,7 +153,6 @@ static int convert_image(const Item *item, const Config *config, const char *tem
     char input[MAX_PATH_LEN + 32];
     char *argv[40];
     int argc = 0;
-    size_t limit;
     int status;
 
     if (image_input_argument(item->src_path, item->extension, input, sizeof(input)) != 0) {
@@ -91,18 +160,18 @@ static int convert_image(const Item *item, const Config *config, const char *tem
         return -1;
     }
     snprintf(quality, sizeof(quality), "%d", config->output_quality);
-    /* ImageMagick 6 (Debian 12, Ubuntu 24.04 and older) has convert, but no magick. */
-    argv[argc++] = !program_on_path("magick") && program_on_path("convert") ? "convert" : "magick";
-    for (limit = 0; limit < sizeof(image_limits) / sizeof(image_limits[0]); limit++) {
-        argv[argc++] = "-limit";
-        argv[argc++] = (char *)image_limits[limit][0];
-        argv[argc++] = (char *)image_limits[limit][1];
-    }
+    argv[argc++] = has_only_convert() ? "convert" : "magick";
+    argc = add_image_limits(argv, argc);
     if (config->image_single_thread) {
         /* Several images convert at once; one thread each avoids oversubscribing the cores. */
         argv[argc++] = "-limit";
         argv[argc++] = "thread";
         argv[argc++] = "1";
+    }
+    if (strncmp(input, "tiff:", 5) == 0) {
+        /* The layers Photoshop keeps in a TIFF are no pages of it. */
+        argv[argc++] = "-define";
+        argv[argc++] = "tiff:ignore-layers=true";
     }
     argv[argc++] = input;
     /* Turn the pixels upright and reset the EXIF orientation, so removing EXIF never leaves a photo sideways. */
@@ -118,45 +187,157 @@ static int convert_image(const Item *item, const Config *config, const char *tem
     argv[argc] = NULL;
     status = run_process(argv);
     if (status == 127 && !terminate_requested && strcmp(argv[0], "magick") == 0) {
-        discard_output(temporary_path);
+        discard_image(temporary_path);
         argv[0] = "convert";
         status = run_process(argv);
     }
     if (status != 0) {
-        discard_output(temporary_path);
+        discard_image(temporary_path);
         log_message("ERROR", status == 127 ?
                     "Image conversion failed for '%s' (install ImageMagick)" :
                     "Image conversion failed for '%s'", item->src_path);
         return -1;
     }
     if (config->remove_gps_exif && !config->remove_all_exif) {
-        char *gps_argv[] = {"exiftool", "-q", "-q", "-overwrite_original",
-                            "-gps:all=", "-xmp:gps*=", (char *)temporary_path, NULL};
-        if (run_process(gps_argv) != 0) {
-            discard_output(temporary_path);
-            log_message("ERROR", "Unable to remove GPS data from '%s'; it was not written",
-                        item->src_path);
-            return -1;
-        }
+        size_t pages = count_pages(temporary_path);
+        size_t page = 0;
+
+        do {
+            char path[MAX_PATH_LEN];
+            if (pages == 0) snprintf(path, sizeof(path), "%s", temporary_path);
+            else if (page_path(temporary_path, page, 1, path, sizeof(path)) != 0) path[0] = '\0';
+            if (path[0] == '\0' || remove_gps_data(path) != 0) {
+                discard_image(temporary_path);
+                log_message("ERROR", "Unable to remove GPS data from '%s'; it was not written",
+                            item->src_path);
+                return -1;
+            }
+        } while (++page < pages);
     }
     return 0;
 }
 
+/*
+ * The sizes of a source and its converted image, from their headers alone
+ * (-ping), in one go. Nothing depends on them, so whatever goes wrong only
+ * leaves them unknown.
+ */
+static void read_image_sizes(const Item *item, const char *temporary_path, ImageSizes *sizes)
+{
+    char source[MAX_PATH_LEN + 32];
+    char result[MAX_PATH_LEN + 32];
+    char page[MAX_PATH_LEN];
+    char output[4096];
+    char *argv[40];
+    int argc = 0;
+    char *last;
+    ImageSizes found = {0, 0, 0, 0};
+
+    memset(sizes, 0, sizeof(*sizes));
+    if (count_pages(temporary_path) > 0) {
+        if (page_path(temporary_path, 0, 1, page, sizeof(page)) != 0) return;
+        temporary_path = page;
+    }
+    if (terminate_requested ||
+        image_input_argument(item->src_path, item->extension, source, sizeof(source)) != 0 ||
+        image_input_argument(temporary_path, extension_of(temporary_path), result, sizeof(result)) != 0) return;
+    if (!has_only_convert()) argv[argc++] = "magick";
+    argv[argc++] = "identify";
+    argc = add_image_limits(argv, argc);
+    argv[argc++] = "-ping";
+    argv[argc++] = "-format";
+    argv[argc++] = "%w %h\\n";
+    argv[argc++] = source;
+    argv[argc++] = result;
+    argv[argc] = NULL;
+    if (run_capture_within(argv, output, sizeof(output), SIZES_SECONDS) != 0) return;
+    /* One line per page: the first is the source's, the last the result's (its first page). */
+    while (output[0] != '\0' && output[strlen(output) - 1] == '\n') output[strlen(output) - 1] = '\0';
+    last = strrchr(output, '\n');
+    if (last == NULL || strlen(output) >= sizeof(output) - 2 ||
+        sscanf(output, "%d %d", &found.source_width, &found.source_height) != 2 ||
+        sscanf(last + 1, "%d %d", &found.result_width, &found.result_height) != 2 ||
+        found.source_width <= 0 || found.source_height <= 0 ||
+        found.result_width <= 0 || found.result_height <= 0) return;
+    *sizes = found;
+}
+
+/*
+ * Move the pages of one image into place as "name-1.jpg", "name-2.jpg", ...
+ * (with leading zeros, so that they sort in order). All or none: a source may
+ * be deleted only when every page of it has been written.
+ */
+static int commit_pages(Item *item, const char *output_path, const char *temporary_path, size_t pages)
+{
+    PathStack written = {0};
+    int digits = snprintf(NULL, 0, "%zu", pages);
+    off_t total = 0;
+    size_t i;
+
+    for (i = 0; i < pages; i++) {
+        char page[MAX_PATH_LEN];
+        char desired[MAX_PATH_LEN];
+        char final_path[MAX_PATH_LEN];
+        struct stat info;
+
+        if (page_path(temporary_path, i, 1, page, sizeof(page)) != 0 ||
+            require_regular_file(page, "image output", &info) != 0) break;
+        if (info.st_size == 0) {
+            log_message("ERROR", "Page %zu of '%s' came out empty", i + 1, item->src_path);
+            break;
+        }
+        if (page_path(output_path, i + 1, digits, desired, sizeof(desired)) != 0 ||
+            reserve_output_path(desired, final_path, sizeof(final_path)) != 0) {
+            log_message("ERROR", "Output path is too long for '%s'", item->src_path);
+            break;
+        }
+        if (commit_output(page, final_path) != 0) break;
+        path_stack_push(&written, final_path);
+        total += info.st_size;
+    }
+    if (i < pages) {
+        char page[MAX_PATH_LEN];
+        for (; i < pages; i++) {
+            if (page_path(temporary_path, i, 1, page, sizeof(page)) == 0) discard_output(page);
+        }
+        for (i = 0; i < written.count; i++) discard_output(written.paths[i]);
+        path_stack_free(&written);
+        return -1;
+    }
+    mark_outgoing(item, written.paths[0], total);
+    for (i = 0; i < pages; i++) {
+        log_file_only("INFO", "Page %zu of '%s': '%s'", i + 1, item->src_path, written.paths[i]);
+    }
+    path_stack_free(&written);
+    return 0;
+}
+
 /* Move a finished image into place, or throw away a failed one. */
-static int finish_image(Item *item, char *output_path, const char *temporary_path, int result)
+static int finish_image(Item *item, char *output_path, const char *temporary_path, int result,
+                        const ImageSizes *sizes)
 {
     struct stat info;
+    char text[DESCRIPTION_SIZE];
+    size_t pages;
 
     if (result != 0) {
-        discard_output(temporary_path);
+        discard_image(temporary_path);
         return -1;
     }
-    if (require_regular_file(temporary_path, "image output", &info) != 0) {
-        discard_output(temporary_path);
-        return -1;
+    pages = count_pages(temporary_path);
+    if (pages > 0) {
+        if (commit_pages(item, output_path, temporary_path, pages) != 0) return -1;
+    } else {
+        if (require_regular_file(temporary_path, "image output", &info) != 0) {
+            discard_output(temporary_path);
+            return -1;
+        }
+        if (commit_output(temporary_path, output_path) != 0) return -1;
+        mark_outgoing(item, output_path, info.st_size);
     }
-    if (commit_output(temporary_path, output_path) != 0) return -1;
-    mark_outgoing(item, output_path, info.st_size);
+    describe_image_result(item, sizes, pages, text, sizeof(text));
+    set_string(&item->change, text);
+    log_file_only("INFO", "Image result '%s': %s", item->dst_path, text);
     return 0;
 }
 
@@ -164,11 +345,14 @@ int process_image(Item *item, const Config *config)
 {
     char output_path[MAX_PATH_LEN];
     char temporary_path[MAX_PATH_LEN];
+    ImageSizes sizes = {0, 0, 0, 0};
     int prepared = prepare_image(item, config, output_path, temporary_path);
+    int result;
 
     if (prepared != 0) return prepared > 0 ? 0 : -1;
-    return finish_image(item, output_path, temporary_path,
-                        convert_image(item, config, temporary_path));
+    result = convert_image(item, config, temporary_path);
+    if (result == 0) read_image_sizes(item, temporary_path, &sizes);
+    return finish_image(item, output_path, temporary_path, result, &sizes);
 }
 
 /*
@@ -201,6 +385,7 @@ int decide_image_jobs(const Config *config, size_t image_count, char *reason, si
 typedef struct {
     Item *item;
     pid_t pid;
+    int sizes_fd; /* the worker writes an ImageSizes here; -1: none */
     char output_path[MAX_PATH_LEN];
     char temporary_path[MAX_PATH_LEN];
     struct timespec started_at;
@@ -210,7 +395,8 @@ typedef struct {
  * Convert every image in list with up to `jobs` worker processes. The main
  * process picks the output names (so two images never get the same one) and
  * moves each result into place; a worker only runs the converters into its
- * temporary file. Returns the number of failed images.
+ * temporary file and passes back the image sizes. Returns the number of
+ * failed images.
  */
 size_t run_image_pool(ItemList *list, const Config *config, int jobs,
                       size_t image_count, int unlink_sources)
@@ -235,6 +421,7 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
             ImageJob *job = NULL;
             pid_t child;
             int prepared;
+            int sizes_pipe[2] = {-1, -1};
 
             if (item->kind != KIND_IMAGE) continue;
             for (slot = 0; slot < jobs; slot++) {
@@ -252,6 +439,13 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
                 print_progressbar(done, image_count);
                 continue;
             }
+            if (pipe(sizes_pipe) == 0) {
+                /* A converter that outlives its worker must not keep the pipe open. */
+                fcntl(sizes_pipe[0], F_SETFD, FD_CLOEXEC);
+                fcntl(sizes_pipe[1], F_SETFD, FD_CLOEXEC);
+            } else {
+                sizes_pipe[0] = sizes_pipe[1] = -1;
+            }
             fflush(stdout);
             fflush(stderr);
             if (log_file != NULL) fflush(log_file);
@@ -259,17 +453,29 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
             if (child < 0) {
                 log_message("ERROR", "Unable to start an image worker for '%s': %s",
                             item->src_path, strerror(errno));
-                finish_image(item, job->output_path, job->temporary_path, -1);
+                if (sizes_pipe[0] >= 0) {
+                    close(sizes_pipe[0]);
+                    close(sizes_pipe[1]);
+                }
+                finish_image(item, job->output_path, job->temporary_path, -1, NULL);
                 failures++;
                 done++;
                 continue;
             }
             if (child == 0) {
+                ImageSizes sizes;
                 int i;
                 /* The worker's own converter is the only child it must stop on a signal. */
                 for (i = 0; i < MAX_VIDEO_JOBS; i++) active_video_children[i] = -1;
-                _exit(convert_image(item, config, job->temporary_path) == 0 ? 0 : 1);
+                if (convert_image(item, config, job->temporary_path) != 0) _exit(1);
+                if (sizes_pipe[1] >= 0) {
+                    read_image_sizes(item, job->temporary_path, &sizes);
+                    if (write(sizes_pipe[1], &sizes, sizeof(sizes)) < 0) _exit(0); /* only shown */
+                }
+                _exit(0);
             }
+            if (sizes_pipe[1] >= 0) close(sizes_pipe[1]);
+            job->sizes_fd = sizes_pipe[0];
             job->pid = child;
             active_video_children[slot] = child;
             if (terminate_requested) kill(child, SIGTERM);
@@ -285,6 +491,7 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
         for (slot = 0; slot < jobs; slot++) {
             ImageJob *job = &pool[slot];
             struct timespec completed_at;
+            ImageSizes sizes = {0, 0, 0, 0};
             int result;
 
             if (job->pid != finished) continue;
@@ -292,7 +499,14 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
             active_video_children[slot] = -1;
             active--;
             result = WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
-            if (finish_image(job->item, job->output_path, job->temporary_path, result) != 0) {
+            if (job->sizes_fd >= 0) {
+                /* The worker is gone, so this never waits. */
+                if (read(job->sizes_fd, &sizes, sizeof(sizes)) != (ssize_t)sizeof(sizes)) {
+                    memset(&sizes, 0, sizeof(sizes));
+                }
+                close(job->sizes_fd);
+            }
+            if (finish_image(job->item, job->output_path, job->temporary_path, result, &sizes) != 0) {
                 failures++;
             }
             if (job->item->outgoing_completed && get_monotonic_time(&completed_at) == 0) {

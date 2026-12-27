@@ -1,6 +1,7 @@
 #include "common.h"
 #include "describe.h"
 #include "files.h"
+#include "paths.h"
 
 /* Add a field to a line of fields separated by " | ". */
 static void add_field(char *line, size_t size, const char *format, ...)
@@ -99,6 +100,31 @@ static void format_bit_rate(double rate, char *out, size_t out_size)
 {
     if (rate >= 999500) snprintf(out, out_size, "%.1f", rate / 1000000);
     else snprintf(out, out_size, "%.0f", rate / 1000);
+}
+
+/* Rounded; no "-0%", and nothing but an empty file is "-100%". */
+long long size_change_percent(off_t before, off_t after)
+{
+    double change;
+
+    if (before <= 0) return 0;
+    change = 100.0 * ((double)after - (double)before) / (double)before;
+    if (change < -99 && after > 0) return -99;
+    return (long long)(change < 0 ? change - 0.5 : change + 0.5);
+}
+
+/* "3.15 GB -> 1.18 GB (-63%)" */
+void describe_size_change(off_t before, off_t after, char *out, size_t out_size)
+{
+    char old_size[32];
+    char new_size[32];
+    long long change = size_change_percent(before, after);
+
+    format_size(before, old_size, sizeof(old_size));
+    format_size(after, new_size, sizeof(new_size));
+    if (before <= 0) snprintf(out, out_size, "%s -> %s", old_size, new_size);
+    else snprintf(out, out_size, change == 0 ? "%s -> %s (%lld%%)" : "%s -> %s (%+lld%%)",
+                  old_size, new_size, change);
 }
 
 /* ---- the lines ------------------------------------------------------------ */
@@ -246,16 +272,68 @@ void describe_result(const MediaInfo *source, off_t source_size, const MediaInfo
                       same_unit ? "" : old_unit, after, new_unit);
         }
     }
-    format_size(source_size, before, sizeof(before));
-    format_size(result_size, after, sizeof(after));
-    if (source_size > 0) {
-        double change = 100.0 * ((double)result_size - (double)source_size) / (double)source_size;
-        /* No "-0%", and nothing but an empty file is "-100%". */
-        if (change > -0.5 && change < 0.5) change = 0;
-        if (change < -99 && result_size > 0) change = -99;
-        add_field(out, out_size, change == 0 ? "%s -> %s (%.0f%%)" : "%s -> %s (%+.0f%%)",
-                  before, after, change);
-    } else {
-        add_field(out, out_size, "%s -> %s", before, after);
+    describe_size_change(source_size, result_size, before, sizeof(before));
+    add_field(out, out_size, "%s", before);
+}
+
+/* ---- images --------------------------------------------------------------- */
+
+/* The usual name of the format an extension stands for: ".jpg" is "JPEG". */
+void image_format_name(const char *extension, char *out, size_t out_size)
+{
+    static const char *const names[][2] = {
+        {"jpg", "JPEG"}, {"jpe", "JPEG"}, {"jfif", "JPEG"}, {"tif", "TIFF"}, {"webp", "WebP"},
+    };
+    size_t i;
+
+    if (*extension == '.') extension++;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcasecmp(extension, names[i][0]) == 0) {
+            snprintf(out, out_size, "%s", names[i][1]);
+            return;
+        }
     }
+    snprintf(out, out_size, "%.15s", *extension == '\0' ? "unknown" : extension);
+    for (i = 0; out[i] != '\0'; i++) {
+        if (out[i] >= 'a' && out[i] <= 'z') out[i] = (char)(out[i] - 'a' + 'A');
+    }
+}
+
+/* "JPEG | quality 85"; formats without loss have no such quality. */
+void describe_image_target(const char *extension, int quality, char *out, size_t out_size)
+{
+    static const char *const lossy[] = {"JPEG", "WebP", "HEIC", "HEIF", "AVIF"};
+    char format[16];
+    size_t i;
+
+    image_format_name(extension, format, sizeof(format));
+    out[0] = '\0';
+    add_field(out, out_size, "%s", format);
+    for (i = 0; i < sizeof(lossy) / sizeof(lossy[0]); i++) {
+        if (strcmp(format, lossy[i]) == 0) add_field(out, out_size, "quality %d", quality);
+    }
+}
+
+/* "PNG -> JPEG | 4032x3024 | 9.59 MB -> 3.06 MB (-68%)"; with several pages, the first one's sizes. */
+void describe_image_result(const Item *item, const ImageSizes *sizes, size_t pages,
+                           char *out, size_t out_size)
+{
+    char before[64];
+    char after[64];
+
+    out[0] = '\0';
+    image_format_name(item->extension, before, sizeof(before));
+    image_format_name(extension_of(item->dst_path), after, sizeof(after));
+    add_field(out, out_size, "%s -> %s", before, after);
+    if (pages > 1) add_field(out, out_size, "%zu pages", pages);
+    if (sizes->source_width > 0 && sizes->result_width > 0) {
+        if (sizes->source_width == sizes->result_width && sizes->source_height == sizes->result_height) {
+            add_field(out, out_size, "%dx%d", sizes->result_width, sizes->result_height);
+        } else {
+            add_field(out, out_size, "%dx%d -> %dx%d", sizes->source_width, sizes->source_height,
+                      sizes->result_width, sizes->result_height);
+        }
+    }
+    describe_size_change(item->incoming_size, item->outgoing_size, before, sizeof(before));
+    add_field(out, out_size, "%s", before);
 }

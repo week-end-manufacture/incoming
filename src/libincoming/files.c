@@ -65,18 +65,21 @@ static int rename_no_replace(const char *from, const char *to)
 
 /*
  * Build a hidden temporary path next to the final output. The original
- * extension is kept so converters can still infer the output format.
+ * extension is kept so converters can still infer the output format. The
+ * number keeps the pages of "a.tif" (see image.c) apart from "a-0.png".
  */
 int temporary_output_path(const char *final_path, char *out, size_t out_size)
 {
+    static unsigned int number;
     const char *slash = strrchr(final_path, '/');
     int written;
 
+    number++;
     if (slash == NULL) {
-        written = snprintf(out, out_size, ".ic-partial-%ld-%s", (long)getpid(), final_path);
+        written = snprintf(out, out_size, ".ic-partial-%ld-%u-%s", (long)getpid(), number, final_path);
     } else {
-        written = snprintf(out, out_size, "%.*s/.ic-partial-%ld-%s",
-                           (int)(slash - final_path), final_path, (long)getpid(), slash + 1);
+        written = snprintf(out, out_size, "%.*s/.ic-partial-%ld-%u-%s",
+                           (int)(slash - final_path), final_path, (long)getpid(), number, slash + 1);
     }
     if (written < 0 || (size_t)written >= out_size) return -1;
     if (unlink(out) != 0 && errno != ENOENT) return -1;

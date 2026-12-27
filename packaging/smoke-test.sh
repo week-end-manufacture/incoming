@@ -25,6 +25,8 @@ debian | ubuntu)
     # recommended package that needs an installed one to be upgraded first.
     apt-get install -y -qq "$(one "$DIST"/incoming_*_$deb.deb)" \
         imagemagick handbrake-cli ffmpeg unzip 7zip >/dev/null
+    # Older versions have the HEVC decoder in libheif itself.
+    apt-get install -y -qq libheif-plugin-libde265 >/dev/null 2>&1 || true
     ;;
 fedora)
     dnf -y -q install "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$VERSION_ID.noarch.rpm"
@@ -80,6 +82,21 @@ expect scan.jpg
 expect pages-1.jpg
 expect pages-2.jpg
 [ -z "$(find "$work/out" -name '.ic-partial-*')" ]
+expect sticker.jpg
+expect moves.webp
+# Where ImageMagick has no decoder for them, these are copied.
+heif=
+for name in phone.heic web.avif; do
+    if [ -s "$work/out/${name%.*}.jpg" ]; then
+        heif="$heif ${name#*.}"
+        # The date survives, whichever way ImageMagick writes it.
+        grep -aq "2020:01:02 03:04:05" "$work/out/${name%.*}.jpg" || {
+            echo "no EXIF data: ${name%.*}.jpg" >&2; exit 1; }
+    else
+        expect "$name"
+    fi
+done
+echo "converted besides the usual formats: webp$heif"
 expect zipped_zip/inner.jpg
 expect seven_7z/inner.jpg
 [ "$(cat "$work/out/docs/note.txt")" = "plain file" ]

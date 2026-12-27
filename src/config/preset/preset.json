@@ -1,10 +1,7 @@
  {
 "process_hidden_files_toggle":true,
 
-"filterd_all_ext_dict":{
-"filtered_video_ext_dict":[".asf", ".avi", ".flv", ".mkv", ".mov", ".mp4", ".mpeg", ".ts", ".webm", ".wmv", ".m4v", ".mpg", ".ts", ".mts", ".m2ts", ".vob", ".evo"], 
-"filtered_image_ext_dict":[".jpg",".jpeg",".png",".bmp",".tiff",".tif"]
-},
+"keep_original_if_larger":true,
 
 "minimum_number_of_images_in_archive_for_processing":4,
 
@@ -19,6 +16,7 @@
         "jobs_per_engine":3,
         "max_jobs":8
     },
+    "input_video_ext":"asf,avi,flv,mkv,mov,mp4,mpeg,ts,webm,wmv,m4v,mpg,mts,m2ts,vob,evo",
     "output_video_ext":".mp4",
     "ffmpeg":{
         "codec":"h265",
@@ -40,6 +38,7 @@
 },
 "image_process":{
     "image_process_toggle":true,
+    "input_ext":"jpg,jpeg,png,bmp,tiff,tif,heic,heif,avif,webp",
     "output_ext":".jpg",
     "output_quality":85,
     "assign_untagged_icc_profile_to_sRGB":true,

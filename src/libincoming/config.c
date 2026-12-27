@@ -4,6 +4,7 @@
 #include "json.h"
 #include "log.h"
 #include "paths.h"
+#include "settings.h"
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
@@ -115,6 +116,30 @@ int parse_video_engine(const char *name, EngineChoice *engine)
     return 0;
 }
 
+/* Take over which files are converted: "jpg,png" becomes ".jpg,.png". */
+static void set_extensions(char *out, size_t out_size, const char *list)
+{
+    size_t used = 0;
+
+    while (*list != '\0' && used < out_size) {
+        size_t length = strcspn(list, ",");
+        used += (size_t)snprintf(out + used, out_size - used, "%s.%.*s", used > 0 ? "," : "", (int)length, list);
+        list += length;
+        if (*list == ',') list++;
+    }
+}
+
+static void read_extensions(const JsonValue *object, const char *key, const char *choices,
+                            char *out, size_t out_size)
+{
+    char list[512];
+    char known[512];
+
+    if (object == NULL || setting_string(object, key, list, sizeof(list)) != 0) return;
+    if (parse_extension_list(list, choices, known, sizeof(known)) == 0) set_extensions(out, out_size, known);
+    else log_message("WARNING", "%s is not a list of extensions from %s; using %s", key, choices, out);
+}
+
 int apply_preset_file(Config *config, const char *path)
 {
     JsonValue *preset = NULL;
@@ -125,6 +150,11 @@ int apply_preset_file(Config *config, const char *path)
     config->video_enabled = setting_bool(preset, "video_process_toggle", config->video_enabled);
     config->archive_enabled = setting_bool(preset, "archive_process_toggle", config->archive_enabled);
     config->process_hidden = setting_bool(preset, "process_hidden_files_toggle", config->process_hidden);
+    config->keep_original_if_larger = setting_bool(preset, "keep_original_if_larger",
+                                                   config->keep_original_if_larger);
+    read_extensions(json_find_object(preset, "image_process"), "input_ext", IMAGE_TYPES,
+                    config->image_ext, sizeof(config->image_ext));
+    read_extensions(preset, "input_video_ext", VIDEO_TYPES, config->video_ext, sizeof(config->video_ext));
     config->remove_all_exif = setting_bool(preset, "remove_all_exif_data", config->remove_all_exif);
     config->remove_gps_exif = setting_bool(preset, "remove_only_gps_exif_data", config->remove_gps_exif);
     if (setting_string_in_object(preset, "image_process", "output_ext",
@@ -322,8 +352,9 @@ int load_config(Config *config)
     config->video_jobs_per_engine = 3;
     config->video_max_jobs = 8;
     config->process_hidden = 1;
-    snprintf(config->image_ext, sizeof(config->image_ext), ".jpg,.jpeg,.png,.bmp,.tiff,.tif");
-    snprintf(config->video_ext, sizeof(config->video_ext), ".asf,.avi,.flv,.mkv,.mov,.mp4,.mpeg,.ts,.webm,.wmv,.m4v,.mpg,.mts,.m2ts,.vob,.evo");
+    config->keep_original_if_larger = 1;
+    set_extensions(config->image_ext, sizeof(config->image_ext), DEFAULT_IMAGE_INPUTS);
+    set_extensions(config->video_ext, sizeof(config->video_ext), DEFAULT_VIDEO_INPUTS);
     snprintf(config->output_image_ext, sizeof(config->output_image_ext), ".jpg");
     snprintf(config->output_video_ext, sizeof(config->output_video_ext), ".mp4");
     config->output_quality = 85;

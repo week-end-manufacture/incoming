@@ -7,6 +7,7 @@
 #include "handbrake.h"
 #include "items.h"
 #include "log.h"
+#include "paths.h"
 #include "process.h"
 #include "system.h"
 
@@ -317,15 +318,38 @@ static void print_video_plan(const VideoJob *job)
     fflush(stdout);
 }
 
-/* Show what became of the video, read from the finished file. */
-static void print_video_result(const VideoJob *job)
+/*
+ * Whether the source is the better output: smaller, in the same container and
+ * with the same picture, in the same format or in H.264, which plays wherever
+ * the others do. Not when the conversion had more to do than save space.
+ */
+static int is_original_better(const VideoJob *job, const MediaInfo *output, off_t size)
+{
+    const Item *item = job->item;
+    const MediaInfo *source = &job->source;
+    const EncodeSettings *settings = &job->engine->settings;
+    int plain_h264 = strcmp(source->codec, "h264") == 0 &&
+                     (strcmp(source->pixel_format, "yuv420p") == 0 || strcmp(source->pixel_format, "yuvj420p") == 0);
+
+    return job->engine->config->keep_original_if_larger && size > item->incoming_size &&
+           strcasecmp(item->extension, extension_of(job->output_path)) == 0 &&
+           source->width > 0 && source->width == output->width && source->height == output->height &&
+           source->frame_rate <= output->frame_rate * 1.01 && !source->interlaced &&
+           (plain_h264 || (source->codec[0] != '\0' && strcmp(source->codec, output->codec) == 0)) &&
+           job->engine->has_settings && settings->metadata;
+}
+
+/* Show what became of the video, with what ffprobe read from the conversion of that size. */
+static void print_video_result(const VideoJob *job, const MediaInfo *output, off_t converted_size)
 {
     Item *item = job->item;
-    MediaInfo output;
     char text[DESCRIPTION_SIZE];
 
-    probe_media(item->dst_path, &output, DESCRIBE_SECONDS);
-    describe_result(&job->source, item->incoming_size, &output, item->outgoing_size, text, sizeof(text));
+    if (item->output == OUTPUT_KEPT_ORIGINAL) {
+        describe_kept_video(&job->source, item->incoming_size, converted_size, text, sizeof(text));
+    } else {
+        describe_result(&job->source, item->incoming_size, output, item->outgoing_size, text, sizeof(text));
+    }
     printf("  %s\n", text);
     fflush(stdout);
     log_file_only("INFO", "Video result '%s': %s", item->dst_path, text);
@@ -333,9 +357,11 @@ static void print_video_result(const VideoJob *job)
 }
 
 /* Move a finished conversion into place, or throw away a failed one. */
-static int finish_video(Item *item, char *output_path,
-                        const char *temporary_path, int result)
+static int finish_video(VideoJob *job, int result, int unlink_sources)
 {
+    Item *item = job->item;
+    const char *temporary_path = job->temporary_path;
+    MediaInfo output;
     struct stat info;
 
     if (result != 0) {
@@ -347,8 +373,16 @@ static int finish_video(Item *item, char *output_path,
         discard_output(temporary_path);
         return -1;
     }
-    if (commit_output(temporary_path, output_path) != 0) return -1;
-    mark_outgoing(item, output_path, info.st_size);
+    probe_media(temporary_path, &output, DESCRIBE_SECONDS);
+    if (is_original_better(job, &output, info.st_size)) {
+        discard_output(temporary_path);
+        if (use_original(item, job->output_path, unlink_sources) != 0) return -1;
+        item->output = OUTPUT_KEPT_ORIGINAL;
+    } else {
+        if (commit_output(temporary_path, job->output_path) != 0) return -1;
+        mark_outgoing(item, job->output_path, info.st_size);
+    }
+    print_video_result(job, &output, info.st_size);
     return 0;
 }
 
@@ -633,10 +667,9 @@ static int complete_video_job(VideoJob *job, int result,
     printf("[%zu/%zu] %s %s [%s] (processing time: %s)\n", job->number, video_count,
            result == 0 ? "DONE" : "FAILED", job->item->name, completed_timestamp, processing_time);
     fflush(stdout);
-    result = finish_video(job->item, job->output_path, job->temporary_path, result);
+    result = finish_video(job, result, unlink_sources);
     if (job->item->outgoing_completed) {
         job->item->processing_seconds = elapsed_seconds(&job->started_at, &completed_at);
-        print_video_result(job);
     }
     if (unlink_source_if_requested(job->item, unlink_sources) != 0) result = -1;
     return result;
@@ -705,7 +738,7 @@ size_t run_video_pool(ItemList *list, const VideoEngine *engine, int jobs,
                        build_video_command(job, engine->config->hw_decode) != 0 ? -1 : 0;
             if (prepared == 0) print_video_plan(job);
             if (prepared != 0 || start_video_job(job, (size_t)slot) != 0) {
-                if (finish_video(item, job->output_path, job->temporary_path, -1) != 0) failures++;
+                if (finish_video(job, -1, unlink_sources) != 0) failures++;
                 job->pid = -1;
                 continue;
             }

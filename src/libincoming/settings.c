@@ -4,7 +4,6 @@
 #include "jsonedit.h"
 #include "paths.h"
 
-#define IMAGE_TYPES "jpg,jpeg,png,webp,avif,heic,heif,tiff,tif,bmp,gif,jp2,jxl"
 #define SOFTWARE_SPEEDS "ultrafast,superfast,veryfast,faster,fast,medium,slow,slower,veryslow,placebo," \
                         "0,1,2,3,4,5,6,7,8,9,10,11,12,13"
 
@@ -28,11 +27,15 @@ const Setting settings_table[] = {
 
     {FILE_PRESET, "", "process_hidden_files_toggle", 0, VALUE_BOOL, NULL, 0, 0, NULL, "true",
      "include files whose names start with a dot"},
+    {FILE_PRESET, "", "keep_original_if_larger", 0, VALUE_BOOL, NULL, 0, 0, NULL, "true",
+     "use the source when its conversion is larger and has the same format"},
     {FILE_PRESET, "archive_process", "archive_process_toggle", 0, VALUE_BOOL, NULL, 0, 0, NULL, "true",
      "extract archives"},
 
     {FILE_PRESET, "image_process", "image_process_toggle", 0, VALUE_BOOL, NULL, 0, 0, NULL, "true",
      "convert images"},
+    {FILE_PRESET, "image_process", "input_ext", 1, VALUE_EXTENSION_LIST, IMAGE_TYPES, 0, 0, NULL,
+     DEFAULT_IMAGE_INPUTS, "images to convert; others are copied"},
     {FILE_PRESET, "image_process", "output_ext", 1, VALUE_EXTENSION, IMAGE_TYPES, 0, 0, NULL, ".jpg",
      "image output format"},
     {FILE_PRESET, "image_process", "output_quality", 1, VALUE_INTEGER, NULL, 0, 100, NULL, "85",
@@ -48,6 +51,8 @@ const Setting settings_table[] = {
      "convert videos"},
     {FILE_PRESET, "video_process", "video_engine", 0, VALUE_CHOICE, "handbrake,ffmpeg", 0, 0, NULL,
      "handbrake", "program that converts videos"},
+    {FILE_PRESET, "video_process", "input_video_ext", 0, VALUE_EXTENSION_LIST, VIDEO_TYPES, 0, 0, NULL,
+     DEFAULT_VIDEO_INPUTS, "videos to convert; others are copied"},
     {FILE_PRESET, "video_process", "output_video_ext", 0, VALUE_EXTENSION, "mp4,m4v,mkv", 0, 0, NULL, ".mp4",
      "video output format"},
     {FILE_PRESET, "video_process", "hardware_decoding", 0, VALUE_BOOL, NULL, 0, 0, NULL, "true",
@@ -139,12 +144,14 @@ void setting_accepts(const Setting *setting, char *out, size_t out_size)
     } else if (strcmp(setting->key, "software_speed") == 0) {
         snprintf(out, out_size, "ultrafast to placebo for h264 and h265, 0-13 for av1");
     } else if (setting->choices != NULL) {
-        out[0] = '\0';
+        int several = setting->type == VALUE_EXTENSION_LIST;
+        used = (size_t)snprintf(out, out_size, "%s", several ? "any of " : "");
         for (entry = setting->choices; *entry != '\0' && used < out_size;) {
             size_t length = strcspn(entry, ",");
             int last = entry[length] == '\0';
             used += (size_t)snprintf(out + used, out_size - used, "%s%.*s",
-                                     used == 0 ? "" : last ? " or " : ", ", (int)length, entry);
+                                     entry == setting->choices ? "" : !last ? ", " : several ? " and " : " or ",
+                                     (int)length, entry);
             entry += last ? length : length + 1;
         }
     } else if (setting->type == VALUE_INTEGER || setting->type == VALUE_NUMBER) {
@@ -181,6 +188,36 @@ static int parse_choice(const char *input, const char *choices, char *out, size_
         if (out[i] >= 'A' && out[i] <= 'Z') out[i] = (char)(out[i] - 'A' + 'a');
     }
     return 0;
+}
+
+/*
+ * "JPG, .png" as "jpg,png". Fails when nothing is named, or something that is
+ * not one of choices: ImageMagick takes its decoder from the extension, so a
+ * list must not let in PDF, SVG or the like.
+ */
+int parse_extension_list(const char *input, const char *choices, char *out, size_t out_size)
+{
+    size_t used = 0;
+
+    out[0] = '\0';
+    for (;;) {
+        char word[32];
+        char extension[32];
+        size_t length;
+
+        input += strspn(input, ", ");
+        if (*input == '\0') return used > 0 ? 0 : -1;
+        if (*input == '.') input++;
+        length = strcspn(input, ", ");
+        if (length >= sizeof(word)) return -1;
+        memcpy(word, input, length);
+        word[length] = '\0';
+        input += length;
+        if (parse_choice(word, choices, extension, sizeof(extension)) != 0) return -1;
+        if (used > 0 && name_in_list(extension, out)) continue;
+        used += (size_t)snprintf(out + used, out_size - used, "%s%s", used > 0 ? "," : "", extension);
+        if (used >= out_size) return -1;
+    }
 }
 
 /* Whether the program accepts the value of a file; writes its text to out. */
@@ -226,6 +263,9 @@ int read_setting(const Setting *setting, const JsonValue *value, char *out, size
         /* As much as Config has room for. */
         if (value->type != JSON_STRING || strlen(value->string) > 31) return -1;
         break;
+    case VALUE_EXTENSION_LIST:
+        if (value->type != JSON_STRING) return -1;
+        return parse_extension_list(value->string, setting->choices, out, out_size);
     default:
         if (value->type != JSON_STRING) return -1;
         break;
@@ -371,6 +411,7 @@ int parse_setting(const Setting *setting, const char *input, char *out, size_t o
         out[0] = '.';
         result = parse_choice(input[0] == '.' ? input + 1 : input, setting->choices, out + 1, out_size - 1);
         break;
+    case VALUE_EXTENSION_LIST: result = parse_extension_list(input, setting->choices, out, out_size); break;
     case VALUE_FILENAME:
         /* 200 leaves room for the ".5" of rotated logs within a name's 255 bytes. */
         if (input[0] == '\0' || strchr(input, '/') != NULL || strcmp(input, ".") == 0 ||

@@ -102,7 +102,7 @@ static size_t convert_images(ItemList *list, Config *config, int dummy, int unli
         if (item->kind != KIND_IMAGE) continue;
         get_monotonic_time(&item_started_at);
         if (dummy) create_dummy(item);
-        else if (process_image(item, config) != 0) failures++;
+        else if (process_image(item, config, unlink_sources) != 0) failures++;
         record_processing_time(item, &item_started_at);
         print_progressbar(++done, image_count);
         if (unlink_source_if_requested(item, unlink_sources) != 0) failures++;
@@ -113,37 +113,6 @@ static size_t convert_images(ItemList *list, Config *config, int dummy, int unli
     }
     print_job_done(&started_at);
     return failures;
-}
-
-/* Copy one file that needs no conversion, or move it when its source is to go. */
-static int copy_item(Item *item, int unlink_sources)
-{
-    char output_path[MAX_PATH_LEN];
-    struct stat info;
-
-    if (mkdir_p(item->dst_dir) != 0) {
-        log_message("ERROR", "Unable to create destination directory '%s': %s",
-                    item->dst_dir, strerror(errno));
-        return -1;
-    }
-    if (reserve_output_path(item->dst_path, output_path, sizeof(output_path)) != 0) {
-        log_message("ERROR", "Output path is too long for '%s'", item->src_path);
-        return -1;
-    }
-    if (unlink_sources && move_file(item->src_path, output_path) == 0 &&
-        lstat(output_path, &info) == 0) {
-        /* Same volume: moved in place of copy + delete; nothing left to unlink. */
-        mark_outgoing(item, output_path, info.st_size);
-        item->state = STATE_DELETED;
-        printf("✓ Moved: %s\n", item->src_path);
-        fflush(stdout);
-        log_file_only("INFO", "Moved source file '%s' to '%s'", item->src_path, output_path);
-        return 0;
-    }
-    if (copy_file(item->src_path, output_path) != 0 ||
-        require_regular_file(output_path, "copied output", &info) != 0) return -1;
-    mark_outgoing(item, output_path, info.st_size);
-    return 0;
 }
 
 /* Copy everything that is no image or video. Archives still "incoming" were not extracted. */

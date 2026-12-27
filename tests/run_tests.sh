@@ -805,8 +805,8 @@ cat > "$FFBIN/ffprobe" <<'EOF'
 #!/bin/sh
 [ -n "${FFPROBE_SLEEP:-}" ] && sleep "$FFPROBE_SLEEP"
 case "$*" in
-*" json "*.mp4) cat "${FFPROBE_JSON_OUT:-$FFPROBE_JSON}" ;;
 *" json "*/gap*) cat "$FFPROBE_JSON_GAP" ;;
+*" json "*.mp4) cat "${FFPROBE_JSON_OUT:-$FFPROBE_JSON}" ;;
 *" json "*) [ -n "${FFPROBE_HANG:-}" ] && exec sleep 60; cat "$FFPROBE_JSON" ;;
 *short*.mp4) echo 2.0 ;;
 *) echo 10.0 ;;
@@ -1107,17 +1107,17 @@ echo "image details: a summary on screen, every image in the log and report"
 new_home images
 T="$WORK/images"; mkdir -p "$T/in/sub"
 sized "$T/in/a.jpg" 1000; sized "$T/in/sub/b.JPEG" 1000; sized "$T/in/shrink.png" 1000; sized "$T/in/c.tif" 1000
-for n in 1 2 3 4 5 6 7; do sized "$T/in/grow$n.jpg" ${n}00; done
+for n in 1 2 3 4 5 6 7; do sized "$T/in/grow$n.png" ${n}00; done
 for jobs in 1 4; do
     run -J $jobs -i "$T/in" -o "$T/out$jobs"; status=$?
     check "$jobs at once: settings shown first" \
         '[ $status -eq 0 ] && [ "$(grep -A1 -x "Image Process (total: 11, jobs: $jobs)" "$WORK/stdout" | tail -1)" = "  TOBE  JPEG | quality 85" ]'
     check "$jobs at once: a line for each format" \
-        'shows "JPEG -> JPEG |  9 files | 4.69 KB -> 7.42 KB (+58%)" && shows "PNG -> JPEG  |  1 file  | 1000.00 B -> 500.00 B (-50%)" && shows "TIFF -> JPEG |  1 file  | 1000.00 B -> 1000.00 B (0%)"'
+        'shows "JPEG -> JPEG |  2 files | 1.95 KB -> 1.95 KB (0%)" && shows "PNG -> JPEG  |  8 files | 3.71 KB -> 5.96 KB (+61%)" && shows "TIFF -> JPEG |  1 file  | 1000.00 B -> 1000.00 B (0%)"'
     check "$jobs at once: total" 'shows "Total        | 11 files | 6.64 KB -> 8.89 KB (+34%)"'
     check "$jobs at once: the five that grew most, and how many more" \
-        '[ "$(grep -A6 -x "  Larger than the source: 7 files" "$WORK/stdout" | sed "s/ |.*//; s/^ *//" | tr "\n" " ")" = "Larger than the source: 7 files grow7.jpg grow6.jpg grow5.jpg grow4.jpg grow3.jpg and 2 more, see the report " ]'
-    check "$jobs at once: sizes of one that grew" 'shows "  grow7.jpg | 700.00 B -> 1.37 KB (+100%)"'
+        '[ "$(grep -A6 -x "  Larger than the source: 7 files" "$WORK/stdout" | sed "s/ |.*//; s/^ *//" | tr "\n" " ")" = "Larger than the source: 7 files grow7.png grow6.png grow5.png grow4.png grow3.png and 2 more, see the report " ]'
+    check "$jobs at once: sizes of one that grew" 'shows "  grow7.png | 700.00 B -> 1.37 KB (+100%)"'
 done
 check "every image in the report" '[ "$(grep -h "^Image: " "$HOME"/.config/log/report_*.txt | wc -l | tr -d " ")" -eq 22 ] && grep -qxF "Image: PNG -> JPEG | 4032x3024 | 1000.00 B -> 500.00 B (-50%)" "$HOME"/.config/log/report_*.txt'
 check "every image in the log" 'log_has "Image result .*/shrink.jpg.: PNG -> JPEG | 4032x3024 | "'
@@ -1157,12 +1157,102 @@ sed 's/"image_process_toggle":true/"image_process_toggle":false/' "$HOME/.config
 run -p off -i "$T/two" -o "$T/offout"
 check "image processing off: no details" '! grep -q "Image Process (\|TOBE" "$WORK/stdout"'
 
+echo "the original is used when its conversion is larger"
+new_home keep
+T="$WORK/keep"; mkdir -p "$T/in/sub"
+for name in grow1.jpg grow2.JPEG sub/shrink.jpg grow3.png same.jpg; do sized "$T/in/$name" 1000; done
+printf x >> "$T/in/grow1.jpg"; chmod 640 "$T/in/grow1.jpg"; touch -t 202001020304 "$T/in/grow1.jpg"
+no_partials() { [ -z "$(find "$1" -name ".ic-partial-*")" ]; }
+for jobs in 1 4; do
+    run -J $jobs -i "$T/in" -o "$T/out$jobs"; status=$?
+    check "$jobs at once: original, with its date" \
+        '[ $status -eq 0 ] && cmp -s "$T/in/grow1.jpg" "$T/out$jobs/grow1.jpg" && [ -z "$(find "$T/out$jobs/grow1.jpg" -newer "$T/in/grow1.jpg")" ] && no_partials "$T/out$jobs"'
+    check "$jobs at once: named like a conversion" '[ -f "$T/out$jobs/grow2.jpg" ] && [ ! -f "$T/out$jobs/grow2.JPEG" ]'
+    check "$jobs at once: smaller, or another format: converted" \
+        '[ "$(wc -c < "$T/out$jobs/sub/shrink.jpg")" -eq 500 ] && [ "$(wc -c < "$T/out$jobs/grow3.jpg")" -eq 2000 ]'
+    check "$jobs at once: said in the summary" 'shows "Original kept, as converting made it larger: 2 files" && shows "Larger than the source: 1 file"'
+done
+check "report" 'grep -qxF "Image: JPEG | 4032x3024 | 1000.00 B | original kept, converted it would be 1.95 KB" "$HOME"/.config/log/report_*.txt'
+cp -R "$T/in" "$T/moved"; run -u -i "$T/moved" -o "$T/outu"; status=$?
+check "--unlink: source gone, original in the output" '[ $status -eq 0 ] && [ ! -e "$T/moved/grow1.jpg" ] && cmp -s "$T/in/grow1.jpg" "$T/outu/grow1.jpg"'
+PRESET="$HOME/.config/incoming/preset/preset.json"; cp "$PRESET" "$T/preset"
+sed 's/"output_quality":85/&,"remove_all_exif_data":true/' "$T/preset" > "$PRESET"
+run -i "$T/in" -o "$T/outexif"
+check "metadata to be removed: always converted" '[ "$(wc -c < "$T/outexif/grow2.jpg")" -eq 2000 ]'
+sed 's/^{/{"keep_original_if_larger":false,/' "$T/preset" > "$PRESET"
+run -i "$T/in" -o "$T/outoff"
+check "turned off" '[ "$(wc -c < "$T/outoff/grow2.jpg")" -eq 2000 ]'
+
+echo "a video keeps its original when the conversion is larger"
+new_home keepvideo; hb_preset
+T="$WORK/keepvideo"; mkdir -p "$T/in" "$T/mov"; sized "$T/in/c.mp4" 2500000; sized "$T/mov/c.mov" 2500000
+grown() { (PATH="$WORK/details/bin:$FFBIN:$PATH"; HB_OUT_BYTES=2800000; export PATH HB_OUT_BYTES FFPROBE_JSON FFPROBE_JSON_OUT; run "$@"); }
+FFPROBE_JSON="$WORK/plain.json"; FFPROBE_JSON_OUT="$WORK/plain.json"
+grown -i "$T/in" -o "$T/out"; status=$?
+check "original used" '[ $status -eq 0 ] && cmp -s "$T/in/c.mp4" "$T/out/c.mp4" && no_partials "$T/out"'
+check "and said" 'shows "H.264 | 1920x1080 | 30 fps | 2.0 Mbps | 2.38 MB | original kept, converted it would be 2.67 MB"'
+grown -i "$T/mov" -o "$T/outmov"
+check "another container: converted" '[ "$(wc -c < "$T/outmov/c.mp4")" -eq 2800000 ]'
+cp -R "$T/in" "$T/moved"; grown -u -i "$T/moved" -o "$T/outu"; status=$?
+check "--unlink: source gone, original in the output" '[ $status -eq 0 ] && [ ! -e "$T/moved/c.mp4" ] && cmp -s "$T/in/c.mp4" "$T/outu/c.mp4"'
+mkdir -p "$T/gap"; cp "$T/in/c.mp4" "$T/gap/gap.mp4" # for the ffprobe above, which tells a source from its output by name
+FFPROBE_JSON_GAP="$T/vp9.json"; export FFPROBE_JSON_GAP; sed 's/h264/vp9/' "$WORK/plain.json" > "$FFPROBE_JSON_GAP"
+grown -i "$T/gap" -o "$T/outvp9"
+check "another format than H.264: converted" '[ "$(wc -c < "$T/outvp9/gap.mp4")" -eq 2800000 ]'
+probe_json "$(video_stream 3840 2160 30/1)" "$FFPROBE_JSON_GAP"
+grown -i "$T/gap" -o "$T/outsmall"
+check "a picture made smaller: converted" '[ "$(wc -c < "$T/outsmall/gap.mp4")" -eq 2800000 ]'
+unset FFPROBE_JSON_GAP
+unset FFPROBE_JSON_OUT
+
+echo "HEIC, AVIF and WebP are converted, or copied when ImageMagick cannot read them"
+new_home formats
+T="$WORK/formats"; mkdir -p "$T/in" "$T/bad"
+for name in a.heic b.HEIF c.avif d.webp; do echo "$name" > "$T/in/$name"; done
+# riff FLAGS : the start of a WebP file; the flag 2 is an animation
+riff() { printf 'RIFF\100\000\000\000WEBPVP8X\012\000\000\000\'"$1"'\000\000\000rest of the file'; }
+riff 002 > "$T/in/moves.webp"; riff 020 > "$T/in/still.webp"
+printf '\000\000\000\034ftypavis\000\000\000\000avismif1miaf' > "$T/in/moves.avif"
+: > "$MAGICK_ARGS"
+run -i "$T/in" -o "$T/out"; status=$?
+check "converted" '[ $status -eq 0 ] && [ "$(ls "$T/out" | tr "\n" " ")" = "a.jpg b.jpg c.jpg d.jpg moves.avif moves.webp still.jpg " ]'
+check "decoder named; HEIF is read as HEIC" 'grep -q "heic:$T/in/a.heic" "$MAGICK_ARGS" && grep -q "heic:$T/in/b.HEIF" "$MAGICK_ARGS"'
+check "animations copied as they are" 'cmp -s "$T/in/moves.webp" "$T/out/moves.webp" && cmp -s "$T/in/moves.avif" "$T/out/moves.avif"'
+for name in broken.heic broken2.avif shrink.jpg; do echo "$name" > "$T/bad/$name"; done
+for jobs in 1 4; do
+    run -J $jobs -i "$T/bad" -o "$T/badout$jobs"; status=$?
+    check "$jobs at once: unreadable: copied, no failure" \
+        '[ $status -eq 0 ] && cmp -s "$T/bad/broken.heic" "$T/badout$jobs/broken.heic" && [ -f "$T/badout$jobs/shrink.jpg" ] && no_partials "$T/badout$jobs"'
+    check "$jobs at once: and said" 'grep -q "cannot convert .*broken.heic" "$WORK/stderr" && shows "Copied as they are, ImageMagick cannot read them: 2 files"'
+done
+run -i "$T/bad/broken.heic" -o "$T/one"; check "a single one" 'shows "HEIC | 4032x3024 | 12.00 B | copied as it is, not converted" || shows "HEIC | 12.00 B | copied as it is, not converted"'
+run -u -i "$T/bad" -o "$T/badoutu"; status=$?
+check "--unlink: only the source goes" '[ $status -eq 0 ] && [ ! -e "$T/bad/broken.heic" ] && [ "$(cat "$T/badoutu/broken.heic")" = broken.heic ]'
+for key in remove_all_exif_data remove_only_gps_exif_data; do
+    echo broken > "$T/bad/broken.heic"
+    sed 's/"output_quality"/"'$key'":true,&/' "$HOME/.config/incoming/preset/preset.json" > "$HOME/.config/incoming/preset/private.json"
+    run -u -p private -i "$T/bad" -o "$T/$key"; status=$?
+    check "$key: an unreadable photo is not copied with its metadata" '[ $status -eq 1 ] && [ ! -e "$T/$key/broken.heic" ] && [ -f "$T/bad/broken.heic" ]'
+done
+# exif PREFIX TURNED : a JPEG with EXIF data that says "turned by 90 degrees" (6)
+exif() { printf '\377\330\377\341\000'"$1"'MM\000\052\000\000\000\010\000\001\001\022\000\003\000\000\000\001\000'"$2"'\000\000\000\000\000\000\377\332picture'; }
+exif '\034' '\006' > "$T/in/exif.heic"; exif '\042Exif\000\000' '\001' > "$T/repaired"
+run -i "$T/in/exif.heic" -o "$T/exif"
+check "EXIF data written without its name is repaired" 'cmp -s "$T/repaired" "$T/exif/exif.jpg"'
+cp "$T/repaired" "$T/in/whole.heic"; run -i "$T/in/whole.heic" -o "$T/exif"
+check "complete EXIF data is left alone" 'cmp -s "$T/repaired" "$T/exif/whole.jpg"'
+sed 's/"output_quality"/"input_ext":"JPG, .png",&/' "$HOME/.config/incoming/preset/preset.json" > "$HOME/.config/incoming/preset/few.json"
+run -p few -i "$T/in" -o "$T/few"
+check "input_ext chooses what is converted" '[ -f "$T/few/a.heic" ] && [ ! -f "$T/few/a.jpg" ]'
+sed 's/"output_quality"/"input_ext":"jpg,pdf",&/' "$HOME/.config/incoming/preset/preset.json" > "$HOME/.config/incoming/preset/few.json"
+run -p few -i "$T/in" -o "$T/unknown"
+check "a format that is not allowed: warning, defaults" 'grep -q "input_ext is not a list" "$WORK/stderr" && [ -f "$T/unknown/a.jpg" ]'
+
 echo "an image with several pages gives a file for each"
 new_home pages
 T="$WORK/pages"; mkdir -p "$T/in" "$T/out"
 for name in pages3.tif pages3-0.png pages12many.tif plain.jpg; do echo "$name" > "$T/in/$name"; done
 echo old > "$T/out/pages3-2.jpg"
-no_partials() { [ -z "$(find "$1" -name ".ic-partial-*")" ]; }
 for jobs in 1 4; do
     run -J $jobs -i "$T/in" -o "$T/out$jobs"; status=$?
     check "$jobs at once: every page written, in order" \
@@ -1455,6 +1545,11 @@ check "a run uses the new values" '[ $status -eq 0 ] && grep -q -e "-quality 90 
 config set video_process_toggle off; check "off is false" 'grep -q "\"video_process_toggle\":false," "$PRESET"'
 config set VIDEO_ENGINE FFmpeg; check "names in any case" 'grep -q "\"video_engine\":\"ffmpeg\"," "$PRESET"'
 config set parallel_jobs auto; check "auto is 0" 'grep -q "\"parallel_jobs\":0" "$PRESET"'
+
+config set input_ext ".JPG png, .heic jpg"; check "a list, however it is typed" 'value_is input_ext jpg,png,heic && grep -q "\"input_ext\":\"jpg,png,heic\"," "$PRESET"'
+config set input_ext pdf; status=$?
+check "a list with something else is refused" '[ $status -eq 2 ] && value_is input_ext jpg,png,heic && grep -q "any of jpg, jpeg" "$WORK/stderr"'
+config unset input_ext; check "back to all formats" 'value_is input_ext jpg,jpeg,png,bmp,tiff,tif,heic,heif,avif,webp'
 
 echo "config set refuses what a run could not use"
 config_home refuse

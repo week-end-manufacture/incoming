@@ -31,5 +31,9 @@ void image_format_name(const char *extension, char *out, size_t out_size);
 void describe_image_target(const char *extension, int quality, char *out, size_t out_size);
 void describe_image_result(const Item *item, const ImageSizes *sizes, size_t pages,
                            char *out, size_t out_size);
+void describe_unconverted_image(const Item *item, const ImageSizes *sizes, off_t converted_size,
+                                char *out, size_t out_size);
+void describe_kept_video(const MediaInfo *source, off_t source_size, off_t converted_size,
+                         char *out, size_t out_size);
 
 #endif

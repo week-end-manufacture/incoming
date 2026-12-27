@@ -183,6 +183,8 @@ void print_image_summary(const ItemList *list, size_t image_count)
     ImageGroup groups[SUMMARY_FORMATS];
     ImageGroup total = {"Total", 0, 0, 0};
     size_t group_count = 0;
+    size_t kept = 0;
+    size_t copied = 0;
     int name_width = 0;
     int count_width;
     size_t i;
@@ -200,6 +202,11 @@ void print_image_summary(const ItemList *list, size_t image_count)
             fflush(stdout);
             return;
         }
+        if (item->output == OUTPUT_COPIED) {
+            copied++;
+            continue;
+        }
+        if (item->output == OUTPUT_KEPT_ORIGINAL) kept++;
         image_format_name(item->extension, before, sizeof(before));
         image_format_name(extension_of(item->dst_path), after, sizeof(after));
         snprintf(change, sizeof(change), "%s -> %s", before, after);
@@ -216,7 +223,14 @@ void print_image_summary(const ItemList *list, size_t image_count)
         add_to_group(&groups[j], item);
         add_to_group(&total, item);
     }
-    if (group_count == 0) return;
+    if (copied > 0) {
+        printf("  Copied as they are, ImageMagick cannot read them: %zu %s\n", copied,
+               copied == 1 ? "file" : "files");
+    }
+    if (group_count == 0) {
+        fflush(stdout);
+        return;
+    }
     count_width = snprintf(NULL, 0, "%zu", total.count);
     for (j = 0; j < group_count; j++) {
         int width = (int)strlen(groups[j].change);
@@ -224,6 +238,9 @@ void print_image_summary(const ItemList *list, size_t image_count)
     }
     for (j = 0; j < group_count; j++) print_group(&groups[j], name_width, count_width);
     if (group_count > 1) print_group(&total, name_width, count_width);
+    if (kept > 0) {
+        printf("  Original kept, as converting made it larger: %zu %s\n", kept, kept == 1 ? "file" : "files");
+    }
     print_larger_images(list);
     fflush(stdout);
 }

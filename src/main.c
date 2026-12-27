@@ -126,7 +126,7 @@ static int copy_item(Item *item, int unlink_sources)
         item->state = STATE_DELETED;
         printf("✓ Moved: %s\n", item->src_path);
         fflush(stdout);
-        log_message("INFO", "Moved source file '%s' to '%s'", item->src_path, output_path);
+        log_file_only("INFO", "Moved source file '%s' to '%s'", item->src_path, output_path);
         return 0;
     }
     if (copy_file(item->src_path, output_path) != 0 ||

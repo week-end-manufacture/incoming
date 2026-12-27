@@ -11,6 +11,7 @@ cd "$1"
 convert -size 1600x1200 plasma:red-blue files/photo.png
 convert -size 1600x1200 plasma:green-yellow "files/사진 1.jpg"
 convert -size 800x600 plasma: files/scan.tiff
+convert -size 400x300 plasma: plasma: files/pages.tiff
 mkdir -p files/docs
 echo "plain file" > files/docs/note.txt
 chmod 640 files/docs/note.txt

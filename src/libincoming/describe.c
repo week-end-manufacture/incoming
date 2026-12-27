@@ -314,8 +314,9 @@ void describe_image_target(const char *extension, int quality, char *out, size_t
     }
 }
 
-/* "PNG -> JPEG | 4032x3024 | 9.59 MB -> 3.06 MB (-68%)" */
-void describe_image_result(const Item *item, const ImageSizes *sizes, char *out, size_t out_size)
+/* "PNG -> JPEG | 4032x3024 | 9.59 MB -> 3.06 MB (-68%)"; with several pages, the first one's sizes. */
+void describe_image_result(const Item *item, const ImageSizes *sizes, size_t pages,
+                           char *out, size_t out_size)
 {
     char before[64];
     char after[64];
@@ -324,6 +325,7 @@ void describe_image_result(const Item *item, const ImageSizes *sizes, char *out,
     image_format_name(item->extension, before, sizeof(before));
     image_format_name(extension_of(item->dst_path), after, sizeof(after));
     add_field(out, out_size, "%s -> %s", before, after);
+    if (pages > 1) add_field(out, out_size, "%zu pages", pages);
     if (sizes->source_width > 0 && sizes->result_width > 0) {
         if (sizes->source_width == sizes->result_width && sizes->source_height == sizes->result_height) {
             add_field(out, out_size, "%dx%d", sizes->result_width, sizes->result_height);

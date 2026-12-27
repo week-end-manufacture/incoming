@@ -72,6 +72,52 @@ static int image_input_argument(const char *path, const char *extension,
 }
 
 /*
+ * An image with several pages, such as a scanned TIFF, does not fit in one
+ * JPEG or PNG. ImageMagick then writes a file for each page and puts "-0",
+ * "-1", ... in front of the extension. This is such a path, with the page
+ * number at least digits long.
+ */
+static int page_path(const char *path, size_t page, int digits, char *out, size_t out_size)
+{
+    const char *extension = extension_of(path);
+    int written = snprintf(out, out_size, "%.*s-%0*zu%s", (int)(extension - path), path,
+                           digits, page, extension);
+    return written >= 0 && (size_t)written < out_size ? 0 : -1;
+}
+
+/* How many pages ImageMagick wrote instead of path itself; 0: path is one file. */
+static size_t count_pages(const char *path)
+{
+    char page[MAX_PATH_LEN];
+    size_t count = 0;
+
+    if (path_exists(path)) return 0;
+    while (page_path(path, count, 1, page, sizeof(page)) == 0 && path_exists(page)) count++;
+    return count;
+}
+
+/* Remove what a conversion wrote, whether one file or pages. */
+static void discard_image(const char *temporary_path)
+{
+    char page[MAX_PATH_LEN];
+    size_t i;
+
+    discard_output(temporary_path);
+    for (i = 0; page_path(temporary_path, i, 1, page, sizeof(page)) == 0 && path_exists(page); i++) {
+        discard_output(page);
+        if (path_exists(page)) break;
+    }
+}
+
+/* Remove the GPS data from one written file. */
+static int remove_gps_data(const char *path)
+{
+    char *argv[] = {"exiftool", "-q", "-q", "-overwrite_original",
+                    "-gps:all=", "-xmp:gps*=", (char *)path, NULL};
+    return run_process(argv);
+}
+
+/*
  * Check the source, create the destination directory and pick the final and
  * temporary output paths. Returns 1 when image conversion is off.
  */
@@ -122,6 +168,11 @@ static int convert_image(const Item *item, const Config *config, const char *tem
         argv[argc++] = "thread";
         argv[argc++] = "1";
     }
+    if (strncmp(input, "tiff:", 5) == 0) {
+        /* The layers Photoshop keeps in a TIFF are no pages of it. */
+        argv[argc++] = "-define";
+        argv[argc++] = "tiff:ignore-layers=true";
+    }
     argv[argc++] = input;
     /* Turn the pixels upright and reset the EXIF orientation, so removing EXIF never leaves a photo sideways. */
     argv[argc++] = "-auto-orient";
@@ -136,26 +187,32 @@ static int convert_image(const Item *item, const Config *config, const char *tem
     argv[argc] = NULL;
     status = run_process(argv);
     if (status == 127 && !terminate_requested && strcmp(argv[0], "magick") == 0) {
-        discard_output(temporary_path);
+        discard_image(temporary_path);
         argv[0] = "convert";
         status = run_process(argv);
     }
     if (status != 0) {
-        discard_output(temporary_path);
+        discard_image(temporary_path);
         log_message("ERROR", status == 127 ?
                     "Image conversion failed for '%s' (install ImageMagick)" :
                     "Image conversion failed for '%s'", item->src_path);
         return -1;
     }
     if (config->remove_gps_exif && !config->remove_all_exif) {
-        char *gps_argv[] = {"exiftool", "-q", "-q", "-overwrite_original",
-                            "-gps:all=", "-xmp:gps*=", (char *)temporary_path, NULL};
-        if (run_process(gps_argv) != 0) {
-            discard_output(temporary_path);
-            log_message("ERROR", "Unable to remove GPS data from '%s'; it was not written",
-                        item->src_path);
-            return -1;
-        }
+        size_t pages = count_pages(temporary_path);
+        size_t page = 0;
+
+        do {
+            char path[MAX_PATH_LEN];
+            if (pages == 0) snprintf(path, sizeof(path), "%s", temporary_path);
+            else if (page_path(temporary_path, page, 1, path, sizeof(path)) != 0) path[0] = '\0';
+            if (path[0] == '\0' || remove_gps_data(path) != 0) {
+                discard_image(temporary_path);
+                log_message("ERROR", "Unable to remove GPS data from '%s'; it was not written",
+                            item->src_path);
+                return -1;
+            }
+        } while (++page < pages);
     }
     return 0;
 }
@@ -169,6 +226,7 @@ static void read_image_sizes(const Item *item, const char *temporary_path, Image
 {
     char source[MAX_PATH_LEN + 32];
     char result[MAX_PATH_LEN + 32];
+    char page[MAX_PATH_LEN];
     char output[4096];
     char *argv[40];
     int argc = 0;
@@ -176,6 +234,10 @@ static void read_image_sizes(const Item *item, const char *temporary_path, Image
     ImageSizes found = {0, 0, 0, 0};
 
     memset(sizes, 0, sizeof(*sizes));
+    if (count_pages(temporary_path) > 0) {
+        if (page_path(temporary_path, 0, 1, page, sizeof(page)) != 0) return;
+        temporary_path = page;
+    }
     if (terminate_requested ||
         image_input_argument(item->src_path, item->extension, source, sizeof(source)) != 0 ||
         image_input_argument(temporary_path, extension_of(temporary_path), result, sizeof(result)) != 0) return;
@@ -189,7 +251,7 @@ static void read_image_sizes(const Item *item, const char *temporary_path, Image
     argv[argc++] = result;
     argv[argc] = NULL;
     if (run_capture_within(argv, output, sizeof(output), SIZES_SECONDS) != 0) return;
-    /* One line per page: the first is the source's, the last the result's. */
+    /* One line per page: the first is the source's, the last the result's (its first page). */
     while (output[0] != '\0' && output[strlen(output) - 1] == '\n') output[strlen(output) - 1] = '\0';
     last = strrchr(output, '\n');
     if (last == NULL || strlen(output) >= sizeof(output) - 2 ||
@@ -200,24 +262,80 @@ static void read_image_sizes(const Item *item, const char *temporary_path, Image
     *sizes = found;
 }
 
+/*
+ * Move the pages of one image into place as "name-1.jpg", "name-2.jpg", ...
+ * (with leading zeros, so that they sort in order). All or none: a source may
+ * be deleted only when every page of it has been written.
+ */
+static int commit_pages(Item *item, const char *output_path, const char *temporary_path, size_t pages)
+{
+    PathStack written = {0};
+    int digits = snprintf(NULL, 0, "%zu", pages);
+    off_t total = 0;
+    size_t i;
+
+    for (i = 0; i < pages; i++) {
+        char page[MAX_PATH_LEN];
+        char desired[MAX_PATH_LEN];
+        char final_path[MAX_PATH_LEN];
+        struct stat info;
+
+        if (page_path(temporary_path, i, 1, page, sizeof(page)) != 0 ||
+            require_regular_file(page, "image output", &info) != 0) break;
+        if (info.st_size == 0) {
+            log_message("ERROR", "Page %zu of '%s' came out empty", i + 1, item->src_path);
+            break;
+        }
+        if (page_path(output_path, i + 1, digits, desired, sizeof(desired)) != 0 ||
+            reserve_output_path(desired, final_path, sizeof(final_path)) != 0) {
+            log_message("ERROR", "Output path is too long for '%s'", item->src_path);
+            break;
+        }
+        if (commit_output(page, final_path) != 0) break;
+        path_stack_push(&written, final_path);
+        total += info.st_size;
+    }
+    if (i < pages) {
+        char page[MAX_PATH_LEN];
+        for (; i < pages; i++) {
+            if (page_path(temporary_path, i, 1, page, sizeof(page)) == 0) discard_output(page);
+        }
+        for (i = 0; i < written.count; i++) discard_output(written.paths[i]);
+        path_stack_free(&written);
+        return -1;
+    }
+    mark_outgoing(item, written.paths[0], total);
+    for (i = 0; i < pages; i++) {
+        log_file_only("INFO", "Page %zu of '%s': '%s'", i + 1, item->src_path, written.paths[i]);
+    }
+    path_stack_free(&written);
+    return 0;
+}
+
 /* Move a finished image into place, or throw away a failed one. */
 static int finish_image(Item *item, char *output_path, const char *temporary_path, int result,
                         const ImageSizes *sizes)
 {
     struct stat info;
     char text[DESCRIPTION_SIZE];
+    size_t pages;
 
     if (result != 0) {
-        discard_output(temporary_path);
+        discard_image(temporary_path);
         return -1;
     }
-    if (require_regular_file(temporary_path, "image output", &info) != 0) {
-        discard_output(temporary_path);
-        return -1;
+    pages = count_pages(temporary_path);
+    if (pages > 0) {
+        if (commit_pages(item, output_path, temporary_path, pages) != 0) return -1;
+    } else {
+        if (require_regular_file(temporary_path, "image output", &info) != 0) {
+            discard_output(temporary_path);
+            return -1;
+        }
+        if (commit_output(temporary_path, output_path) != 0) return -1;
+        mark_outgoing(item, output_path, info.st_size);
     }
-    if (commit_output(temporary_path, output_path) != 0) return -1;
-    mark_outgoing(item, output_path, info.st_size);
-    describe_image_result(item, sizes, text, sizeof(text));
+    describe_image_result(item, sizes, pages, text, sizeof(text));
     set_string(&item->change, text);
     log_file_only("INFO", "Image result '%s': %s", item->dst_path, text);
     return 0;

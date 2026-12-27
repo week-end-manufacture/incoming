@@ -654,6 +654,7 @@ Image Process: [█████████████████████�
 - A run with a single image shows that image instead of the summary.
 - The log and the report have a line for every image, with its width and height:
   `Image: PNG -> JPEG | 4032x3024 | 23.57 MB -> 2.03 MB (-91%)`.
+- An image with several pages counts as one file, with the size of all its pages.
 - Images that could not be converted are not counted.
 
 ### Basic Processing
@@ -758,6 +759,11 @@ leaves a truncated file under the final name. If two inputs in one run would
 produce the same output (for example `photo.png` and `photo.jpg` both become
 `photo.jpg`), the later one is written as `photo (1).jpg` instead of
 overwriting the first.
+
+An image with several pages, such as a scanned TIFF, becomes one file for each
+page when the output format holds a single one: `scan.tif` gives `scan-1.jpg`,
+`scan-2.jpg` and so on (`scan-01.jpg` from ten pages up). If one page fails, none
+is kept, and `--unlink` deletes the source only when every page was written.
 
 Files already in the output directory are never replaced either. If
 `photo.jpg` is already there (for example from an earlier run), the new

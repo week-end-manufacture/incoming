@@ -29,6 +29,7 @@ long long size_change_percent(off_t before, off_t after);
 void describe_size_change(off_t before, off_t after, char *out, size_t out_size);
 void image_format_name(const char *extension, char *out, size_t out_size);
 void describe_image_target(const char *extension, int quality, char *out, size_t out_size);
-void describe_image_result(const Item *item, const ImageSizes *sizes, char *out, size_t out_size);
+void describe_image_result(const Item *item, const ImageSizes *sizes, size_t pages,
+                           char *out, size_t out_size);
 
 #endif

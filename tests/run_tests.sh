@@ -27,6 +27,8 @@ mkdir -p "$FAKEBIN"
 # FAKE_NO_MAGICK set, magick behaves as if it were not installed. Like the
 # other fakes, it only tells its version when asked for it. The output is as
 # large as the source, but twice as large for grow* and half for shrink*.
+# pagesN* gives N files like a TIFF with N pages, the last one empty for
+# pagesNempty* and an error after them for pagesNbroken*.
 # identify prints $IDENTIFY_OUT, or fails when that is "fail".
 cat > "$FAKEBIN/magick" <<'EOF'
 #!/bin/sh
@@ -48,13 +50,23 @@ if [ -n "${MAGICK_SLEEP:-}" ]; then
     sleep "$MAGICK_SLEEP"; rm -f "$MAGICK_RUNNING/$$"
 fi
 src=
-for arg; do case "$arg" in *:*) src=$arg; break ;; esac; done
+for arg; do case "$arg" in tiff:ignore-layers=true) ;; *:*) src=$arg; break ;; esac; done
 [ -n "$src" ] || { echo "no decoder prefix" >&2; exit 2; }
 src=${src#*:}
 for out; do :; done
 case "${src##*/}" in
 broken*) printf partial > "$out"; exit 1 ;;
 grow*) cat "$src" "$src" > "$out"; exit ;;
+pages*)
+    count=${src##*/pages}; count=${count%%[!0-9]*}; page=0
+    while [ $page -lt "$count" ]; do
+        { echo "page $page"; cat "$src"; } > "${out%.*}-$page.${out##*.}"; page=$((page + 1))
+    done
+    case "${src##*/}" in
+    *empty*) : > "${out%.*}-$((page - 1)).${out##*.}" ;;
+    *broken*) exit 1 ;;
+    esac
+    exit 0 ;;
 shrink*) head -c "$(($(wc -c < "$src") / 2))" "$src" > "$out"; exit ;;
 esac
 cp "$src" "$out"
@@ -1112,6 +1124,29 @@ check "a format without loss has no quality" 'shows "TOBE  PNG" && shows "JPEG -
 sed 's/"image_process_toggle":true/"image_process_toggle":false/' "$HOME/.config/incoming/preset/preset.json" > "$HOME/.config/incoming/preset/off.json"
 run -p off -i "$T/two" -o "$T/offout"
 check "image processing off: no details" '! grep -q "Image Process (\|TOBE" "$WORK/stdout"'
+
+echo "an image with several pages gives a file for each"
+new_home pages
+T="$WORK/pages"; mkdir -p "$T/in" "$T/out"
+for name in pages3.tif pages3-0.png pages12many.tif plain.jpg; do echo "$name" > "$T/in/$name"; done
+echo old > "$T/out/pages3-2.jpg"
+no_partials() { [ -z "$(find "$1" -name ".ic-partial-*")" ]; }
+for jobs in 1 4; do
+    run -J $jobs -i "$T/in" -o "$T/out$jobs"; status=$?
+    check "$jobs at once: every page written, in order" \
+        '[ $status -eq 0 ] && [ "$(head -1 "$T/out$jobs/pages3-1.jpg")" = "page 0" ] && [ "$(head -1 "$T/out$jobs/pages3-2.jpg")" = "page 1" ] && [ "$(head -1 "$T/out$jobs/pages3-3.jpg")" = "page 2" ]'
+    check "$jobs at once: numbers sort in order" '[ "$(head -1 "$T/out$jobs/pages12many-01.jpg")" = "page 0" ] && [ "$(head -1 "$T/out$jobs/pages12many-12.jpg")" = "page 11" ]'
+    check "$jobs at once: nothing mixed up or left behind" 'no_partials "$T/out$jobs" && [ "$(cat "$T/out$jobs/plain.jpg")" = plain.jpg ] && [ "$(find "$T/out$jobs" -type f | wc -l | tr -d " ")" -eq 19 ]'
+done
+run -i "$T/in/pages3.tif" -o "$T/out"; status=$?
+check "existing file kept" '[ $status -eq 0 ] && [ "$(cat "$T/out/pages3-2.jpg")" = old ] && [ "$(head -1 "$T/out/pages3-2 (1).jpg")" = "page 1" ] && [ -f "$T/out/pages3-3.jpg" ]'
+check "pages and their total size shown" 'grep -q "^  TIFF -> JPEG | 3 pages | 4032x3024 | 11.00 B -> 54.00 B (+391%)$" "$WORK/stdout"'
+check "every page in the log" 'log_has "Page 3 of .*/pages3.tif.: .*/pages3-3.jpg."'
+mkdir -p "$T/bad"; for name in pages3broken.tif pages3empty.tif pages2good.tif; do echo v > "$T/bad/$name"; done
+run -u -i "$T/bad" -o "$T/badout"; status=$?
+check "a failed page: no page of that image, source kept" \
+    '[ $status -eq 1 ] && no_partials "$T/badout" && [ "$(ls "$T/badout" | tr "\n" " ")" = "pages2good-1.jpg pages2good-2.jpg " ] && [ -f "$T/bad/pages3broken.tif" ] && [ -f "$T/bad/pages3empty.tif" ]'
+check "all pages written: source deleted" '[ ! -e "$T/bad/pages2good.tif" ]'
 
 echo "the shipped example configuration works as installed"
 HOME="$WORK/home-shipped"; export HOME

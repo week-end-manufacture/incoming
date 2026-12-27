@@ -69,6 +69,9 @@ expect() { [ -s "$work/out/$1" ] || { echo "missing output: $1" >&2; find "$work
 expect photo.jpg
 expect "사진 1.jpg"
 expect scan.jpg
+expect pages-1.jpg
+expect pages-2.jpg
+[ -z "$(find "$work/out" -name '.ic-partial-*')" ]
 expect zipped_zip/inner.jpg
 expect seven_7z/inner.jpg
 [ "$(cat "$work/out/docs/note.txt")" = "plain file" ]
@@ -81,6 +84,7 @@ in_report() {
 }
 in_report 'Image: PNG -> JPEG | 1600x1200 | .* -> .* (.*%)$'
 in_report 'Image: TIFF -> JPEG | 800x600 | '
+in_report 'Image: TIFF -> JPEG | 2 pages | 400x300 | '
 if [ $video = yes ]; then in_report 'Video: H.264 -> H.26[45] | 640x360 | .* (.*%)$'; fi
 # check_videos DIRECTORY
 check_videos() {

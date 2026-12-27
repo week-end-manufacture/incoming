@@ -51,6 +51,7 @@ void log_file_only(const char *level, const char *format, ...)
     vfprintf(log_file, format, args);
     va_end(args);
     fputc('\n', log_file);
+    fflush(log_file);
 }
 
 int get_monotonic_time(struct timespec *out)

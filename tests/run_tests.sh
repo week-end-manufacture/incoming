@@ -176,6 +176,8 @@ check "no output for failed file" '[ ! -e "$T/out/broken.jpg" ]'
 check "no partial files left" '[ -z "$(find "$T/out" -name ".ic-partial-*")" ]'
 check "failed source kept" '[ -f "$T/in/broken.png" ]'
 check "converted source unlinked" '[ ! -e "$T/in/fine.png" ]'
+check "unlink shown once" '[ "$(cat "$WORK/stdout" "$WORK/stderr" | grep -c "Unlinked.*fine.png")" -eq 1 ]'
+check "unlink logged" 'grep -q "Unlinked source file .*fine.png" "$HOME/.config/log/incoming.log"'
 
 echo "zip contents are extracted and processed in the same run, without prompts"
 new_home zip
@@ -664,6 +666,8 @@ check "exit status 0" '[ $status -eq 0 ]'
 check "same file moved, not copied" '[ "$(ls -i "$T/out/sub/m.txt" | awk "{print \$1}")" = "$inode" ]'
 check "source gone" '[ ! -e "$T/in/sub/m.txt" ]'
 check "move reported" 'grep -q "Moved: $T/in/sub/m.txt" "$WORK/stdout"'
+check "move shown once" '[ "$(cat "$WORK/stdout" "$WORK/stderr" | grep -c "Moved.*/in/sub/m.txt")" -eq 1 ]'
+check "move logged" 'grep -q "Moved source file .*/in/sub/m.txt" "$HOME/.config/log/incoming.log"'
 check "existing file not replaced by a move" '[ "$(cat "$T/out/n.txt")" = taken ] && [ "$(cat "$T/out/n (1).txt")" = n ]'
 check "no unlink error" '! grep -q "Unable to unlink" "$WORK/stderr"'
 

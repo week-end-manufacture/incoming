@@ -270,18 +270,13 @@ int main(int argc, char **argv)
     }
     {
         char preset_path[MAX_PATH_LEN];
-        if (config.default_preset[0] == '/') {
-            if (snprintf(preset_path, sizeof(preset_path), "%s", config.default_preset) >=
-                (int)sizeof(preset_path)) {
-                log_message("ERROR", "Default preset path is too long");
-                fclose(log_file);
-                return EXIT_FAILURE;
-            }
-        } else if (snprintf(preset_path, sizeof(preset_path), "%s/%s", home,
-                            config.default_preset) >= (int)sizeof(preset_path)) {
+        if (resolve_config_path(&config, config.default_preset, preset_path, sizeof(preset_path)) != 0) {
             log_message("ERROR", "Default preset path is too long");
             fclose(log_file);
             return EXIT_FAILURE;
+        }
+        if (config.defaults_dir[0] != '\0') {
+            snprintf(config.default_preset, sizeof(config.default_preset), "%s", preset_path);
         }
         if (apply_preset_file(&config, preset_path) != 0) {
             fclose(log_file);
@@ -304,6 +299,7 @@ int main(int argc, char **argv)
         else { print_usage(); return 2; }
     }
     print_banner();
+    announce_default_settings(&config);
     if (open_settings) {
         char settings_dir[MAX_PATH_LEN];
         int can_open = home != NULL;
@@ -317,6 +313,7 @@ int main(int argc, char **argv)
         if ((display == NULL || display[0] == '\0') && (wayland == NULL || wayland[0] == '\0')) can_open = 0;
 #endif
         snprintf(settings_dir, sizeof(settings_dir), "%s/.config/incoming", home == NULL ? "." : home);
+        if (!path_exists(settings_dir)) can_open = 0;
         open_args[1] = settings_dir;
         printf("Settings: %s\n", settings_dir);
         fflush(stdout);
@@ -326,8 +323,8 @@ int main(int argc, char **argv)
     trim_trailing_slash(config.src_dir);
     trim_trailing_slash(config.dst_dir);
     if (config.src_dir[0] == '\0') {
-        log_message("ERROR", "No input given: pass -i PATH, or set one with: "
-                    "incoming config set src_dir_path PATH");
+        log_message("ERROR", "No input given: pass -i PATH%s", config.defaults_dir[0] != '\0' ? "" :
+                    ", or set one with: incoming config set src_dir_path PATH");
         fclose(log_file);
         return 2;
     }
@@ -452,10 +449,9 @@ int main(int argc, char **argv)
             return 2;
         }
     }
-    if (config.handbrake_preset[0] != '/' && config.handbrake_preset[0] != '\0') {
+    if (config.handbrake_preset[0] != '\0') {
         char preset_path[MAX_PATH_LEN];
-        if (snprintf(preset_path, sizeof(preset_path), "%s/%s", home,
-                     config.handbrake_preset) >= (int)sizeof(preset_path)) {
+        if (resolve_config_path(&config, config.handbrake_preset, preset_path, sizeof(preset_path)) != 0) {
             log_message("ERROR", "HandBrake preset path is too long");
             fclose(log_file);
             return EXIT_FAILURE;

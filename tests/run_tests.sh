@@ -1163,6 +1163,78 @@ rm "$HOME/.config/incoming/handbrake_preset.json"
 run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/out-ffmpeg"; status=$?
 check "ffmpeg needs neither HandBrake nor its preset" '[ $status -eq 0 ] && [ -f "$T/out-ffmpeg/clip.mp4" ] && [ ! -s "$WORK/handbrake.args" ]'
 
+echo "without settings.json the default settings are used, and that is said"
+# installed DIR : incoming in DIR as a package installs it, linked like Homebrew does
+installed() {
+    mkdir -p "$1/keg/bin" "$1/keg/share/incoming" "$1/bin"
+    cp "$BIN" "$1/keg/bin/incoming"; cp -R "$CONFIG_DIR" "$1/keg/share/incoming/config"
+    ln -s ../keg/bin/incoming "$1/bin/incoming"
+}
+# without_settings PROGRAM ... : run another copy of incoming, with the fake ffmpeg
+without_settings() { (BIN=$1; shift; run_ffmpeg "$@"); }
+said() { grep -q "No settings.json in ~/.config/incoming; using the default settings" "$1"; }
+HOME="$WORK/home-defaults"; export HOME; mkdir -p "$HOME"
+T="$WORK/defaults"; mkdir -p "$T/in/sub"; installed "$T/app"
+DEFAULTS=$(cd "$T/app/keg/share/incoming/config" && pwd -P)
+echo v > "$T/in/clip.mov"; echo p > "$T/in/photo.png"; echo n > "$T/in/sub/note.txt"
+without_settings "$T/app/bin/incoming" -i "$T/in" -o "$T/out"; status=$?
+check "exit status 0" '[ $status -eq 0 ]'
+check "video, image and other file written" \
+    '[ -f "$T/out/clip.mp4" ] && [ -f "$T/out/photo.jpg" ] && [ -f "$T/out/sub/note.txt" ]'
+check "said on screen and in the log" 'said "$WORK/stderr" && said "$HOME/.config/log/incoming.log"'
+check "says how to change them" 'grep -qF "cp -Rn \"$DEFAULTS\"/* ~/.config/incoming/" "$WORK/stderr"'
+check "HandBrake gets the default preset" 'grep -qF -- "$DEFAULTS/handbrake_preset.json" "$WORK/handbrake.args"'
+check "the preset really used is shown" 'grep -qF "[$DEFAULTS/preset/preset.json]" "$WORK/stdout"'
+check "nothing is written to the settings folder" '[ ! -e "$HOME/.config/incoming" ]'
+without_settings "$T/app/bin/incoming"; status=$?
+check "no input: status 2, no advice that cannot work yet" \
+    '[ $status -eq 2 ] && grep -q "pass -i PATH" "$WORK/stderr" && ! grep -q "config set" "$WORK/stderr"'
+without_settings "$T/app/bin/incoming" -s; status=$?
+check "-s without a settings folder: status 0 and how to get one" '[ $status -eq 0 ] && said "$WORK/stderr"'
+mkdir -p "$HOME/.config/incoming/preset"
+echo '{"image_process":{"output_ext":".png"}}' > "$HOME/.config/incoming/preset/travel.json"
+without_settings "$T/app/bin/incoming" -p travel -i "$T/in/photo.png" -o "$T/travel"; status=$?
+check "-p uses the preset at home" '[ $status -eq 0 ] && [ -f "$T/travel/photo.png" ]'
+echo '{"image_process":{"output_ext":".webp"}}' > "$HOME/.config/incoming/preset/preset.json"
+without_settings "$T/app/bin/incoming" -i "$T/in/photo.png" -o "$T/own"; status=$?
+check "a default preset at home comes first" '[ $status -eq 0 ] && [ -f "$T/own/photo.webp" ]'
+mkdir "$T/beside"; cp "$BIN" "$T/beside/incoming"; cp -R "$CONFIG_DIR" "$T/beside/config"
+HOME="$WORK/home-beside"; export HOME; mkdir -p "$HOME"
+without_settings "$T/beside/incoming" -i "$T/in/photo.png" -o "$T/out-beside"; status=$?
+check "the folder next to the program works too (tar.gz, src/)" '[ $status -eq 0 ] && [ -f "$T/out-beside/photo.jpg" ]'
+
+if [ "$BIN" = "$(cd "$CONFIG_DIR/.." && pwd)/incoming" ]; then
+    # The makefile installs the program the tests run, so only then.
+    for _ in 1 2; do make -s -C "$CONFIG_DIR/.." install DESTDIR="$T/dest" PREFIX=/usr >/dev/null 2>&1; done
+    check "make install brings the default settings, also over older ones" \
+        'diff -r "$CONFIG_DIR" "$T/dest/usr/share/incoming/config" >/dev/null'
+    HOME="$WORK/home-make"; export HOME; mkdir -p "$HOME"
+    without_settings "$T/dest/usr/bin/incoming" -i "$T/in/photo.png" -o "$T/out-make"; status=$?
+    check "and they are used" '[ $status -eq 0 ] && [ -f "$T/out-make/photo.jpg" ]'
+fi
+HOME="$WORK/home-beside"; export HOME
+
+echo "a settings.json that cannot be used is an error, not a reason for the defaults"
+mkdir -p "$HOME/.config/incoming"; echo '{' > "$HOME/.config/incoming/settings.json"
+without_settings "$T/app/bin/incoming" -i "$T/in" -o "$T/out-damaged"; status=$?
+check "damaged: status 1" '[ $status -eq 1 ] && ! said "$WORK/stderr" && [ ! -e "$T/out-damaged" ]'
+rm "$HOME/.config/incoming/settings.json"; ln -s "$T/nowhere.json" "$HOME/.config/incoming/settings.json"
+without_settings "$T/app/bin/incoming" -i "$T/in" -o "$T/out-link"; status=$?
+check "broken link: status 1" '[ $status -eq 1 ] && ! said "$WORK/stderr" && [ ! -e "$T/out-link" ]'
+rm "$HOME/.config/incoming/settings.json"
+cp "$CONFIG_DIR/settings.json" "$HOME/.config/incoming/"
+without_settings "$T/app/bin/incoming" -i "$T/in" -o "$T/out-nopreset"; status=$?
+check "settings.json without its preset: status 1" '[ $status -eq 1 ] && ! said "$WORK/stderr"'
+cp -R "$CONFIG_DIR"/* "$HOME/.config/incoming/"
+without_settings "$T/app/bin/incoming" -i "$T/in" -o "$T/out-set"; status=$?
+check "complete settings: nothing said" '[ $status -eq 0 ] && ! said "$WORK/stderr"'
+if [ ! -e /opt/homebrew/share/incoming ] && [ ! -e /usr/local/share/incoming ] &&
+    [ ! -e /home/linuxbrew/.linuxbrew/share/incoming ] && [ ! -e /usr/share/incoming ]; then
+    mkdir "$T/alone"; cp "$BIN" "$T/alone/incoming"; HOME="$WORK/home-alone"; export HOME; mkdir -p "$HOME"
+    without_settings "$T/alone/incoming" -i "$T/in" -o "$T/out-alone"; status=$?
+    check "no default settings installed either: status 1" '[ $status -eq 1 ] && grep -q "settings.json" "$WORK/stderr"'
+fi
+
 echo "module versions are shown, and what changed since the last run"
 new_home modules
 T="$WORK/modules"; mkdir -p "$T/in" "$T/bin"; echo n > "$T/in/note.txt"

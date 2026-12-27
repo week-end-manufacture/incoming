@@ -31,6 +31,9 @@ $(BUILD_DIR):
 install: $(TARGET)
 	install -d "$(DESTDIR)$(PREFIX)/bin"
 	install -m 755 $(TARGET) "$(DESTDIR)$(PREFIX)/bin/$(TARGET)"
+	install -d "$(DESTDIR)$(PREFIX)/share/incoming/config/preset"
+	install -m 644 config/*.json "$(DESTDIR)$(PREFIX)/share/incoming/config/"
+	install -m 644 config/preset/*.json "$(DESTDIR)$(PREFIX)/share/incoming/config/preset/"
 
 test: $(TARGET)
 	sh ../tests/run_tests.sh ./$(TARGET)

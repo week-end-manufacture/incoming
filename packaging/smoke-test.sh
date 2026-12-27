@@ -50,6 +50,14 @@ alpine)
 *) echo "unknown distribution: $ID" >&2; exit 1 ;;
 esac
 
+# Right after the installation, without any settings.
+HOME=$(mktemp -d)
+export HOME
+cp -Rp "$SAMPLES/files" "$HOME/in"
+incoming -i "$HOME/in" -o "$HOME/out" 2>"$HOME/messages" || { cat "$HOME/messages"; exit 1; }
+[ -s "$HOME/out/photo.jpg" ]
+grep -q "using the default settings" "$HOME/messages"
+
 HOME=$(mktemp -d)
 export HOME
 mkdir -p "$HOME/.config/incoming"

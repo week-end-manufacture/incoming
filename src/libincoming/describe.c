@@ -276,6 +276,22 @@ void describe_result(const MediaInfo *source, off_t source_size, const MediaInfo
     add_field(out, out_size, "%s", before);
 }
 
+static void add_kept_note(off_t converted_size, char *out, size_t out_size)
+{
+    char size[32];
+
+    format_size(converted_size, size, sizeof(size));
+    add_field(out, out_size, "original kept, converted it would be %s", size);
+}
+
+/* "H.264 | 1920x1080 | 30 fps | 2.0 Mbps | 2.38 MB | original kept, converted it would be 2.67 MB" */
+void describe_kept_video(const MediaInfo *source, off_t source_size, off_t converted_size,
+                         char *out, size_t out_size)
+{
+    describe_source(source, source_size, out, out_size);
+    add_kept_note(converted_size, out, out_size);
+}
+
 /* ---- images --------------------------------------------------------------- */
 
 /* The usual name of the format an extension stands for: ".jpg" is "JPEG". */
@@ -336,4 +352,24 @@ void describe_image_result(const Item *item, const ImageSizes *sizes, size_t pag
     }
     describe_size_change(item->incoming_size, item->outgoing_size, before, sizeof(before));
     add_field(out, out_size, "%s", before);
+}
+
+/*
+ * An image whose source was used. converted_size is what the conversion came
+ * to: "JPEG | 800x600 | 14.48 KB | original kept, converted it would be 24.29 KB";
+ * 0: there was none.
+ */
+void describe_unconverted_image(const Item *item, const ImageSizes *sizes, off_t converted_size,
+                                char *out, size_t out_size)
+{
+    char text[32];
+
+    out[0] = '\0';
+    image_format_name(item->extension, text, sizeof(text));
+    add_field(out, out_size, "%s", text);
+    if (sizes->source_width > 0) add_field(out, out_size, "%dx%d", sizes->source_width, sizes->source_height);
+    format_size(item->incoming_size, text, sizeof(text));
+    add_field(out, out_size, "%s", text);
+    if (converted_size > 0) add_kept_note(converted_size, out, out_size);
+    else add_field(out, out_size, "copied as it is, not converted");
 }

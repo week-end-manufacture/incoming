@@ -49,6 +49,9 @@
 typedef enum { KIND_VIDEO, KIND_IMAGE, KIND_ARCHIVE, KIND_OTHER } Kind;
 typedef enum { STATE_INCOMING, STATE_OUTGOING, STATE_UNZIPPED, STATE_DELETED, STATE_DUMMY } State;
 
+/* What was written for an image or video: its conversion, or the source itself. */
+typedef enum { OUTPUT_CONVERTED, OUTPUT_KEPT_ORIGINAL, OUTPUT_COPIED } OutputKind;
+
 typedef struct {
     char *src_dir;
     char *dst_dir;
@@ -62,6 +65,7 @@ typedef struct {
     off_t outgoing_size;
     double processing_seconds;
     int outgoing_completed;
+    OutputKind output;
     char *change;        /* what the conversion of an image or video changed, for the report, or NULL */
     int archive_depth;
 } Item;
@@ -104,6 +108,7 @@ typedef struct {
     int video_jobs_per_engine;
     int video_max_jobs;
     int process_hidden;
+    int keep_original_if_larger;
     int create_log_dst_dir;
     int image_jobs;          /* 0: auto */
     int image_single_thread; /* set while images convert in parallel */

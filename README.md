@@ -18,7 +18,7 @@
 a single file), converts images and videos, extracts archives, and copies other
 files to an output directory.
 
-- Version: **1.2.2**
+- Version: **1.3.0**
 - Implementation: C11
 - License: [MIT](./LICENSE)
 - Repository: <https://github.com/week-end-manufacture/incoming>
@@ -65,7 +65,8 @@ Notes on speed and hardware:
 - Extract ZIP, RAR, and 7z archives
 - Show and change settings with `incoming config`, checked before they are saved
 - Copy files with unknown extensions without conversion
-- Configure output extensions and image quality
+- Configure input and output extensions and image quality
+- Keep the original when converting would only make it larger
 - Preview the output structure with `--dummy`
 - Delete successfully converted or copied source files with `--unlink`
 - Write processing logs and display per-file progress
@@ -83,10 +84,25 @@ Notes on speed and hardware:
 
 The default image extensions are:
 
-`.jpg`, `.jpeg`, `.png`, `.bmp`, `.tiff`, `.tif`
+`.jpg`, `.jpeg`, `.png`, `.bmp`, `.tiff`, `.tif`, `.heic`, `.heif`, `.avif`,
+`.webp`
 
 Images are converted to `.jpg` by default while keeping the original base name.
 For example, `photo.png` becomes `photo.jpg` in the output directory.
+
+Photos keep their EXIF data, such as the date and the location, also when they
+come from HEIC, AVIF or WebP.
+
+- To leave a format alone, list only the others:
+  `incoming config set input_ext jpg,jpeg,png,bmp,tiff,tif` copies HEIC, AVIF
+  and WebP files as they are.
+- Animated WebP, AVIF and HEIC files are copied as they are.
+- HEIC, AVIF and WebP files that ImageMagick cannot read are copied as they
+  are, with a warning, and do not count as failed. When metadata is to be
+  removed they do fail, and nothing is written for them. Not every ImageMagick
+  has the decoders; Homebrew's has them all. Where HEIC files are only copied,
+  this adds the decoder: `sudo apt install libheif-plugin-libde265` on Debian
+  and Ubuntu, or `libheif-freeworld` from RPM Fusion on Fedora.
 
 ### Videos
 
@@ -94,6 +110,8 @@ The default video extensions are:
 
 `.asf`, `.avi`, `.flv`, `.mkv`, `.mov`, `.mp4`, `.mpeg`, `.ts`, `.webm`,
 `.wmv`, `.m4v`, `.mpg`, `.mts`, `.m2ts`, `.vob`, `.evo`
+
+`input_video_ext` changes the list.
 
 Videos are converted to `.mp4` by default and encoded according to the
 configured HandBrake preset. HandBrakeCLI does this by default; see
@@ -398,9 +416,12 @@ The C implementation reads these preset keys:
 | `video_process_toggle` | boolean | `true` | Enable video conversion |
 | `archive_process.archive_process_toggle` | boolean | `true` | Extract ZIP, RAR and 7z archives; `false` copies them unchanged |
 | `process_hidden_files_toggle` | boolean | `true` | Include files and directories whose names start with `.` |
+| `keep_original_if_larger` | boolean | `true` | Use the source when its conversion is larger; see [Larger Results](#larger-results) |
+| `image_process.input_ext` | string | see [Images](#images) | Images to convert, such as `jpg,png`; others are copied. Also possible: `gif`, `jp2`, `jxl` |
 | `image_process.output_ext` | string | `.jpg` | Image output extension |
 | `image_process.output_quality` | integer | `85` | ImageMagick output quality from `0` to `100` |
 | `image_process.parallel_jobs` | integer | `0` | Images converted at once (1-16); `0` means one per performance core, at most one per GB of memory |
+| `video_process.input_video_ext` | string | see [Videos](#videos) | Videos to convert; others are copied. Also possible: `3gp`, `mxf`, `ogv` |
 | `video_process.output_video_ext` | string | `.mp4` | Video output extension |
 | `remove_all_exif_data` | boolean | `false` | Remove EXIF, XMP, IPTC and comments; the colour (ICC) profile is kept |
 | `remove_only_gps_exif_data` | boolean | `false` | Remove only location (GPS) data with `exiftool`; without `exiftool`, all EXIF is removed instead |
@@ -665,16 +686,40 @@ Image Process: [█████████████████████�
   PNG -> JPEG  |  28 files | 665.6 MB -> 72.0 MB (-89%)
   Total        | 240 files | 1.86 GB -> 612.0 MB (-68%)
   Larger than the source: 1 file
-    IMG_0012.jpg | 1.66 MB -> 2.01 MB (+21%)
+    IMG_0012.heic | 1.66 MB -> 2.01 MB (+21%)
 ```
 
-- A JPEG that was already compressed more than `output_quality` asks for can
-  grow. The five that grew most are listed, with the number of the others.
+- An image can grow when it changes its format, for example from HEIC to JPEG.
+  The five that grew most are listed, with the number of the others.
+- Images whose original was kept because converting made it larger are counted
+  in a line of their own; see [Larger Results](#larger-results).
 - A run with a single image shows that image instead of the summary.
 - The log and the report have a line for every image, with its width and height:
   `Image: PNG -> JPEG | 4032x3024 | 23.57 MB -> 2.03 MB (-91%)`.
 - An image with several pages counts as one file, with the size of all its pages.
 - Images that could not be converted are not counted.
+
+### Larger Results
+
+A file that is already compressed well can become larger when it is converted
+again. incoming then puts the original in the output instead, under the name
+the conversion would have had, and says so:
+
+```text
+  JPEG | 800x600 | 14.48 KB | original kept, converted it would be 24.29 KB
+```
+
+This is done only when the original is as good as the conversion:
+
+- An image must already have the output format. A HEIC photo that grows as a
+  JPEG stays a JPEG.
+- A video must have the output extension, the same picture size, and the
+  output's video format or 8-bit H.264. `ffprobe` is needed to tell.
+- With `remove_all_exif_data` or `remove_only_gps_exif_data`, images are always
+  converted, because the original still has that data.
+
+An original keeps its EXIF orientation instead of being turned upright. To
+always convert, run `incoming config set keep_original_if_larger off`.
 
 ### Basic Processing
 
@@ -836,6 +881,7 @@ offers:
 | `describe` | Describe the source, settings and result of videos and images in one line each |
 | `encode`, `hbpreset` | Read the video settings, or a HandBrake preset, into `EncodeSettings` |
 | `process`, `system` | Start programs, handle signals, detect hardware |
+| `exif` | Repair the EXIF data that older ImageMagick versions write |
 | `files`, `paths` | Copy, move and name files safely |
 | `log`, `report`, `banner` | Output |
 
@@ -885,8 +931,9 @@ make CC=clang CFLAGS="-std=c11 -O0 -g -Wall -Wextra -Wpedantic"
   problem. A key is looked up anywhere in its file, so keep key names unique.
 - Paths are limited to 4096 bytes.
 - Some legacy settings, including `open_dst_dir_when_done`, are not applied by
-  the C implementation.
-- Images are always turned upright from their EXIF orientation
+  the C implementation. The lists in `filterd_all_ext_dict` of older presets
+  never were; use `input_ext` and `input_video_ext`.
+- Converted images are always turned upright from their EXIF orientation
   (`-auto-orient`), so removing EXIF never leaves a photo sideways.
 - Hidden files in directories are included by default. Set
   `process_hidden_files_toggle` to `false` in the selected preset to skip

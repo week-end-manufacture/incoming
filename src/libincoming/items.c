@@ -1,6 +1,8 @@
 #include "common.h"
 #include "items.h"
 #include "archive.h"
+#include "files.h"
+#include "image.h"
 #include "log.h"
 #include "paths.h"
 #include "process.h"
@@ -24,10 +26,15 @@ static int extension_in_list(const char *extension, const char *list)
     return 0;
 }
 
-static Kind classify(const char *extension, const Config *config)
+static Kind classify(const char *path, const Config *config)
 {
+    const char *extension = extension_of(path);
+
     if (extension_in_list(extension, config->video_ext)) return KIND_VIDEO;
-    if (extension_in_list(extension, config->image_ext)) return KIND_IMAGE;
+    if (extension_in_list(extension, config->image_ext)) {
+        /* A JPEG for every frame of an animation is of no use to anybody. */
+        return is_animated_image(path) ? KIND_OTHER : KIND_IMAGE;
+    }
     /* With archive processing off, archives are ordinary files and are copied as they are. */
     if (!config->archive_enabled) return KIND_OTHER;
     if (strcasecmp(extension, ".zip") == 0 || strcasecmp(extension, ".rar") == 0 ||
@@ -122,7 +129,7 @@ static void scan_directory(const char *source, const char *destination,
             } else if (S_ISREG(info.st_mode)) {
                 if (strncmp(entry->d_name, ".ic-partial-", 12) == 0) continue;
                 list_add(list, current_source, current_destination, entry->d_name, source_path,
-                         destination_path, classify(extension_of(entry->d_name), config),
+                         destination_path, classify(source_path, config),
                          STATE_INCOMING, info.st_size);
             }
         }
@@ -149,6 +156,47 @@ void mark_outgoing(Item *item, const char *output_path, off_t size)
     item->outgoing_size = size;
     item->outgoing_completed = 1;
     set_string(&item->dst_path, output_path);
+}
+
+/*
+ * Put the source itself at output_path, a MAX_PATH_LEN buffer with a path from
+ * reserve_output_path(): moved when it is to go anyway, else copied.
+ */
+int use_original(Item *item, char *output_path, int unlink_sources)
+{
+    struct stat info;
+
+    if (unlink_sources && move_file(item->src_path, output_path) == 0 &&
+        lstat(output_path, &info) == 0) {
+        /* Same volume: moved in place of copy + delete; nothing left to unlink. */
+        mark_outgoing(item, output_path, info.st_size);
+        item->state = STATE_DELETED;
+        printf("✓ Moved: %s\n", item->src_path);
+        fflush(stdout);
+        log_file_only("INFO", "Moved source file '%s' to '%s'", item->src_path, output_path);
+        return 0;
+    }
+    if (copy_file(item->src_path, output_path) != 0 ||
+        require_regular_file(output_path, "copied output", &info) != 0) return -1;
+    mark_outgoing(item, output_path, info.st_size);
+    return 0;
+}
+
+/* Copy one file as it is, under its own name, or move it when its source is to go. */
+int copy_item(Item *item, int unlink_sources)
+{
+    char output_path[MAX_PATH_LEN];
+
+    if (mkdir_p(item->dst_dir) != 0) {
+        log_message("ERROR", "Unable to create destination directory '%s': %s",
+                    item->dst_dir, strerror(errno));
+        return -1;
+    }
+    if (reserve_output_path(item->dst_path, output_path, sizeof(output_path)) != 0) {
+        log_message("ERROR", "Output path is too long for '%s'", item->src_path);
+        return -1;
+    }
+    return use_original(item, output_path, unlink_sources);
 }
 
 void free_items(ItemList *list)
@@ -206,7 +254,7 @@ void build_item_list(const Config *config, const char *source_parent,
             return;
         }
         list_add(list, source_parent, config->dst_dir, source_name, config->src_dir,
-                 destination_path, classify(extension_of(source_name), config),
+                 destination_path, classify(config->src_dir, config),
                  STATE_INCOMING, 0);
         {
             struct stat info;
@@ -292,13 +340,13 @@ static int verify_output(const Item *item)
         log_message("ERROR", "Output '%s' is empty", item->dst_path);
         return -1;
     }
-    if ((item->kind == KIND_OTHER || item->kind == KIND_ARCHIVE) &&
+    if ((item->kind == KIND_OTHER || item->kind == KIND_ARCHIVE || item->output != OUTPUT_CONVERTED) &&
         info.st_size != item->incoming_size) {
         log_message("ERROR", "Copy '%s' is %lld bytes but its source is %lld bytes",
                     item->dst_path, (long long)info.st_size, (long long)item->incoming_size);
         return -1;
     }
-    if (item->kind == KIND_VIDEO) {
+    if (item->kind == KIND_VIDEO && item->output == OUTPUT_CONVERTED) {
         static int ffprobe_missing_reported;
         double source_seconds = 0.0;
         double output_seconds = 0.0;

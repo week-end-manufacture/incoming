@@ -44,6 +44,7 @@ overrides:
       - ffmpeg
       - unzip
       - 7zip | p7zip-full
+      - libheif-plugin-libde265
     suggests:
       - unrar | 7zip-rar
       - libimage-exiftool-perl
@@ -65,6 +66,8 @@ overrides:
       - imagemagick
       - imagemagick-jpeg
       - imagemagick-tiff
+      - imagemagick-heic
+      - imagemagick-webp
       - ffmpeg
       - unzip
       - 7zip

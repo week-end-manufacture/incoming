@@ -1,6 +1,8 @@
 #include "common.h"
 #include "image.h"
 #include "describe.h"
+#include "encode.h"
+#include "exif.h"
 #include "files.h"
 #include "items.h"
 #include "log.h"
@@ -39,6 +41,34 @@ static int has_only_convert(void)
     return !program_on_path("magick") && program_on_path("convert");
 }
 
+/* A WebP, AVIF or HEIC file that is an animation, by what its first bytes say. */
+int is_animated_image(const char *path)
+{
+    unsigned char head[21];
+    size_t length;
+    FILE *file;
+
+    if (!name_in_list(extension_of(path) + (*extension_of(path) == '.'), "webp,avif,heic,heif")) return 0;
+    file = fopen(path, "rb");
+    if (file == NULL) return 0;
+    length = fread(head, 1, sizeof(head), file);
+    fclose(file);
+    if (length < sizeof(head)) return 0;
+    if (memcmp(head, "RIFF", 4) == 0 && memcmp(head + 8, "WEBPVP8X", 8) == 0) return (head[20] & 0x02) != 0;
+    return memcmp(head + 4, "ftyp", 4) == 0 &&
+           (memcmp(head + 8, "avis", 4) == 0 || memcmp(head + 8, "hevc", 4) == 0 ||
+            memcmp(head + 8, "hevx", 4) == 0 || memcmp(head + 8, "msf1", 4) == 0);
+}
+
+/*
+ * Formats that not every ImageMagick can read. On Ubuntu, for example, the
+ * HEVC decoder for HEIC is a package of its own, and only trying tells.
+ */
+static int may_lack_decoder(const char *extension)
+{
+    return name_in_list(extension + (*extension == '.'), "heic,heif,avif,webp,jxl,jp2");
+}
+
 /*
  * The input argument for ImageMagick: the path with an explicit decoder
  * taken from the file extension, e.g. "jpeg:/in/photo.jpg". Without it
@@ -66,6 +96,8 @@ static int image_input_argument(const char *path, const char *extension,
         snprintf(coder, sizeof(coder), "jpeg");
     } else if (strcmp(coder, "tif") == 0) {
         snprintf(coder, sizeof(coder), "tiff");
+    } else if (strcmp(coder, "heif") == 0) {
+        snprintf(coder, sizeof(coder), "heic");
     }
     written = snprintf(out, out_size, "%s:%s", coder, path);
     return written >= 0 && (size_t)written < out_size ? 0 : -1;
@@ -151,6 +183,10 @@ static int convert_image(const Item *item, const Config *config, const char *tem
 {
     char quality[16];
     char input[MAX_PATH_LEN + 32];
+    char before[16];
+    char after[16];
+    int repair;
+    int remove_gps;
     char *argv[40];
     int argc = 0;
     int status;
@@ -193,12 +229,17 @@ static int convert_image(const Item *item, const Config *config, const char *tem
     }
     if (status != 0) {
         discard_image(temporary_path);
+        if (may_lack_decoder(item->extension)) return -1; /* see finish_image() */
         log_message("ERROR", status == 127 ?
                     "Image conversion failed for '%s' (install ImageMagick)" :
                     "Image conversion failed for '%s'", item->src_path);
         return -1;
     }
-    if (config->remove_gps_exif && !config->remove_all_exif) {
+    image_format_name(item->extension, before, sizeof(before));
+    image_format_name(extension_of(temporary_path), after, sizeof(after));
+    repair = strcmp(after, "JPEG") == 0 && strcmp(before, "JPEG") != 0;
+    remove_gps = config->remove_gps_exif && !config->remove_all_exif;
+    if (repair || remove_gps) {
         size_t pages = count_pages(temporary_path);
         size_t page = 0;
 
@@ -206,7 +247,14 @@ static int convert_image(const Item *item, const Config *config, const char *tem
             char path[MAX_PATH_LEN];
             if (pages == 0) snprintf(path, sizeof(path), "%s", temporary_path);
             else if (page_path(temporary_path, page, 1, path, sizeof(path)) != 0) path[0] = '\0';
-            if (path[0] == '\0' || remove_gps_data(path) != 0) {
+            /* First the repair: exiftool finds no location in data that it cannot read. */
+            if (path[0] == '\0' || (repair && repair_jpeg_exif(path) != 0)) {
+                discard_image(temporary_path);
+                log_message("ERROR", "Unable to finish the image of '%s'; it was not written",
+                            item->src_path);
+                return -1;
+            }
+            if (remove_gps && remove_gps_data(path) != 0) {
                 discard_image(temporary_path);
                 log_message("ERROR", "Unable to remove GPS data from '%s'; it was not written",
                             item->src_path);
@@ -312,9 +360,30 @@ static int commit_pages(Item *item, const char *output_path, const char *tempora
     return 0;
 }
 
-/* Move a finished image into place, or throw away a failed one. */
-static int finish_image(Item *item, char *output_path, const char *temporary_path, int result,
-                        const ImageSizes *sizes)
+/*
+ * Whether the source is the better output: it has the format asked for and is
+ * smaller. Not when metadata is to go, as the source still has it.
+ */
+static int is_original_better(const Item *item, const Config *config, const char *output_path, off_t size)
+{
+    char before[16];
+    char after[16];
+
+    if (!config->keep_original_if_larger || config->remove_all_exif || config->remove_gps_exif ||
+        size <= item->incoming_size) return 0;
+    image_format_name(item->extension, before, sizeof(before));
+    image_format_name(extension_of(output_path), after, sizeof(after));
+    return strcmp(before, after) == 0;
+}
+
+/*
+ * Move a finished image into place, or throw away a failed one. When the
+ * source is of a format that ImageMagick may be unable to read, it is copied
+ * as it is, so that no photo is missing from the output; but never with
+ * metadata that the user wants removed.
+ */
+static int finish_image(Item *item, const Config *config, char *output_path, const char *temporary_path,
+                        int result, const ImageSizes *sizes, int unlink_sources)
 {
     struct stat info;
     char text[DESCRIPTION_SIZE];
@@ -322,7 +391,18 @@ static int finish_image(Item *item, char *output_path, const char *temporary_pat
 
     if (result != 0) {
         discard_image(temporary_path);
-        return -1;
+        if (terminate_requested || !may_lack_decoder(item->extension)) return -1;
+        if (config->remove_all_exif || config->remove_gps_exif) {
+            log_message("ERROR", "'%s' was not converted, and not copied either, as its metadata is to be removed",
+                        item->src_path);
+            return -1;
+        }
+        log_message("WARNING", "ImageMagick cannot convert '%s'; copying it as it is", item->src_path);
+        if (copy_item(item, unlink_sources) != 0) return -1;
+        item->output = OUTPUT_COPIED;
+        describe_unconverted_image(item, sizes, 0, text, sizeof(text));
+        set_string(&item->change, text);
+        return 0;
     }
     pages = count_pages(temporary_path);
     if (pages > 0) {
@@ -332,16 +412,26 @@ static int finish_image(Item *item, char *output_path, const char *temporary_pat
             discard_output(temporary_path);
             return -1;
         }
-        if (commit_output(temporary_path, output_path) != 0) return -1;
-        mark_outgoing(item, output_path, info.st_size);
+        if (is_original_better(item, config, output_path, info.st_size)) {
+            discard_output(temporary_path);
+            if (use_original(item, output_path, unlink_sources) != 0) return -1;
+            item->output = OUTPUT_KEPT_ORIGINAL;
+        } else {
+            if (commit_output(temporary_path, output_path) != 0) return -1;
+            mark_outgoing(item, output_path, info.st_size);
+        }
     }
-    describe_image_result(item, sizes, pages, text, sizeof(text));
+    if (item->output == OUTPUT_KEPT_ORIGINAL) {
+        describe_unconverted_image(item, sizes, info.st_size, text, sizeof(text));
+    } else {
+        describe_image_result(item, sizes, pages, text, sizeof(text));
+    }
     set_string(&item->change, text);
     log_file_only("INFO", "Image result '%s': %s", item->dst_path, text);
     return 0;
 }
 
-int process_image(Item *item, const Config *config)
+int process_image(Item *item, const Config *config, int unlink_sources)
 {
     char output_path[MAX_PATH_LEN];
     char temporary_path[MAX_PATH_LEN];
@@ -352,7 +442,7 @@ int process_image(Item *item, const Config *config)
     if (prepared != 0) return prepared > 0 ? 0 : -1;
     result = convert_image(item, config, temporary_path);
     if (result == 0) read_image_sizes(item, temporary_path, &sizes);
-    return finish_image(item, output_path, temporary_path, result, &sizes);
+    return finish_image(item, config, output_path, temporary_path, result, &sizes, unlink_sources);
 }
 
 /*
@@ -457,7 +547,7 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
                     close(sizes_pipe[0]);
                     close(sizes_pipe[1]);
                 }
-                finish_image(item, job->output_path, job->temporary_path, -1, NULL);
+                discard_image(job->temporary_path);
                 failures++;
                 done++;
                 continue;
@@ -506,7 +596,8 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
                 }
                 close(job->sizes_fd);
             }
-            if (finish_image(job->item, job->output_path, job->temporary_path, result, &sizes) != 0) {
+            if (finish_image(job->item, config, job->output_path, job->temporary_path, result, &sizes,
+                             unlink_sources) != 0) {
                 failures++;
             }
             if (job->item->outgoing_completed && get_monotonic_time(&completed_at) == 0) {

@@ -2,7 +2,7 @@
 #ifndef INCOMING_VERSION_H
 #define INCOMING_VERSION_H
 
-#define INCOMING_VERSION "1.2.2"
+#define INCOMING_VERSION "1.3.0"
 #define INCOMING_VENDOR "Week End Manufacture"
 #define INCOMING_HOMEPAGE "https://github.com/week-end-manufacture/incoming"
 

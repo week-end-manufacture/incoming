@@ -228,7 +228,8 @@ distribution has. Some do not have all of them:
 - openSUSE: HandBrake comes from the Packman repository.
 - Alpine: enable the community repository and add `handbrake`.
 
-Then copy the example settings to your home folder:
+incoming then runs with its default settings. To change them, copy them to
+your home folder:
 
 ```sh
 mkdir -p ~/.config/incoming
@@ -257,7 +258,8 @@ sudo make install PREFIX=/usr/local
 ```
 
 Because the Makefile installs to `$(PREFIX)/bin`, explicitly setting
-`PREFIX` is recommended when choosing a system-wide installation path.
+`PREFIX` is recommended when choosing a system-wide installation path. The
+default settings go to `$(PREFIX)/share/incoming/config`.
 
 ### Homebrew Formula
 
@@ -279,12 +281,13 @@ Homebrew refuses formulae from third-party taps until they are trusted, which
 is what `brew trust` does. Older Homebrew versions have no `brew trust`
 command and need only the other two lines.
 
-When installed through the Formula, example configuration files are placed
-under Homebrew's `share/incoming` directory. Copy them before the first run:
+When installed through the Formula, the default settings are placed under
+Homebrew's `share/incoming` directory. To change them, copy them to your home
+folder:
 
 ```sh
 mkdir -p ~/.config/incoming
-cp -R "$(brew --prefix)/share/incoming/config/"* ~/.config/incoming/
+cp -Rn "$(brew --prefix)/share/incoming/config/"* ~/.config/incoming/
 ```
 
 ## Configuration
@@ -295,7 +298,16 @@ At startup, the program reads:
 ~/.config/incoming/settings.json
 ```
 
-Execution fails if the file is missing or does not contain these required keys:
+Without this file, incoming uses the default settings it was installed with,
+says so at the start of the run, and shows the commands that copy them to your
+home folder for changing. Give the input with `-i`; without `-o`, the output
+goes to `[IC]<input>` next to it. The default settings are looked for next to
+the program (`config`), in `../share/incoming/config` from there, and in the
+`share` directories of Homebrew and the Linux packages. A preset that is
+already in `~/.config/incoming` is used instead of the default one.
+
+A file that is there must be valid JSON and contain these required keys, or
+the run fails:
 
 - `src_dir_path`
 - `dst_dir_path`

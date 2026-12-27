@@ -4,6 +4,9 @@
 #include "json.h"
 #include "log.h"
 #include "paths.h"
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 int setting_string(const JsonValue *root, const char *key, char *out, size_t out_size)
 {
@@ -175,27 +178,113 @@ int apply_preset_file(Config *config, const char *path)
     return 0;
 }
 
-/* Without settings.json nothing works, so say where the example is. */
-void suggest_example_settings(void)
+/* The folder the running program is in, with links resolved. */
+static int program_folder(char *out, size_t out_size)
+{
+    char *path = NULL;
+    char *slash;
+    int result = -1;
+#if defined(__APPLE__)
+    char started_as[MAX_PATH_LEN];
+    uint32_t size = sizeof(started_as);
+
+    if (_NSGetExecutablePath(started_as, &size) == 0) path = realpath(started_as, NULL);
+#elif defined(__linux__)
+    path = realpath("/proc/self/exe", NULL);
+#endif
+    if (path == NULL) return -1;
+    slash = strrchr(path, '/');
+    if (slash != NULL && strlen(path) < out_size) {
+        *slash = '\0';
+        snprintf(out, out_size, "%s", path);
+        result = 0;
+    }
+    free(path);
+    return result;
+}
+
+static int has_settings(const char *folder)
+{
+    char path[MAX_PATH_LEN];
+    return path_join(path, sizeof(path), folder, "settings.json") == 0 && path_exists(path);
+}
+
+/* The settings incoming is installed with: those of this very copy, else a known place. */
+static int find_default_settings(char *out, size_t out_size)
 {
     static const char *const folders[] = {
         "/opt/homebrew/share/incoming/config", "/usr/local/share/incoming/config",
         "/home/linuxbrew/.linuxbrew/share/incoming/config", "/usr/share/incoming/config",
     };
+    char program[MAX_PATH_LEN];
     size_t i;
 
-    for (i = 0; i < sizeof(folders) / sizeof(folders[0]); i++) {
-        if (!path_exists(folders[i])) continue;
-        fprintf(stderr, "Copy the example settings first:\n"
-                "  mkdir -p ~/.config/incoming\n  cp -Rn %s/* ~/.config/incoming/\n", folders[i]);
-        return;
+    if (program_folder(program, sizeof(program)) == 0) {
+        char *slash = strrchr(program, '/');
+        /* Next to the program in the tar.gz and the source tree. */
+        if (path_join(out, out_size, program, "config") == 0 && has_settings(out)) return 0;
+        if (slash != NULL) {
+            *slash = '\0';
+            if (path_join(out, out_size, program, "share/incoming/config") == 0 && has_settings(out)) return 0;
+        }
     }
+    for (i = 0; i < sizeof(folders) / sizeof(folders[0]); i++) {
+        if (!has_settings(folders[i])) continue;
+        snprintf(out, out_size, "%s", folders[i]);
+        return 0;
+    }
+    return -1;
+}
+
+static void print_copy_commands(const char *folder)
+{
+    fprintf(stderr, "  mkdir -p ~/.config/incoming\n  cp -Rn \"%s\"/* ~/.config/incoming/\n", folder);
+}
+
+/* There is no settings.json to show or change, so say where to get one. */
+void suggest_example_settings(void)
+{
+    char folder[MAX_PATH_LEN];
+
+    if (find_default_settings(folder, sizeof(folder)) != 0) return;
+    fprintf(stderr, "Copy the default settings first:\n");
+    print_copy_commands(folder);
+}
+
+/* Say that a run does without a settings.json, and how to get one. */
+void announce_default_settings(const Config *config)
+{
+    if (config->defaults_dir[0] == '\0') return;
+    log_message("INFO", "No settings.json in ~/.config/incoming; using the default settings");
+    fprintf(stderr, "To change them, copy them to your home folder first:\n");
+    print_copy_commands(config->defaults_dir);
+}
+
+/*
+ * The file a path in the settings stands for: a relative one starts at the home
+ * folder. Without a settings.json, files missing there are the installed ones.
+ */
+int resolve_config_path(const Config *config, const char *path, char *out, size_t out_size)
+{
+    static const char settings_folder[] = ".config/incoming/";
+    const char *home = getenv("HOME");
+    int written;
+
+    if (path[0] == '/') {
+        written = snprintf(out, out_size, "%s", path);
+        return written >= 0 && (size_t)written < out_size ? 0 : -1;
+    }
+    if (path_join(out, out_size, home == NULL ? "" : home, path) != 0) return -1;
+    if (config->defaults_dir[0] == '\0' || path_exists(out) ||
+        strncmp(path, settings_folder, strlen(settings_folder)) != 0) return 0;
+    return path_join(out, out_size, config->defaults_dir, path + strlen(settings_folder));
 }
 
 int load_config(Config *config)
 {
     const char *home = getenv("HOME");
     char settings_path[MAX_PATH_LEN];
+    char defaults_dir[MAX_PATH_LEN] = "";
     JsonValue *json = NULL;
     if (home == NULL || home[0] == '\0') {
         log_message("ERROR", "HOME environment variable is not set");
@@ -206,11 +295,16 @@ int load_config(Config *config)
         log_message("ERROR", "Settings file path is too long");
         return -1;
     }
-    if (read_json_file(settings_path, &json) != 0) {
-        if (!path_exists(settings_path)) suggest_example_settings();
+    /* A settings.json that is there but damaged stays an error: its values were meant to count. */
+    if (!path_exists(settings_path) && errno == ENOENT &&
+        find_default_settings(defaults_dir, sizeof(defaults_dir)) == 0 &&
+        path_join(settings_path, sizeof(settings_path), defaults_dir, "settings.json") != 0) {
+        log_message("ERROR", "Settings file path is too long");
         return -1;
     }
+    if (read_json_file(settings_path, &json) != 0) return -1;
     memset(config, 0, sizeof(*config));
+    snprintf(config->defaults_dir, sizeof(config->defaults_dir), "%s", defaults_dir);
     if (setting_string(json, "src_dir_path", config->src_dir, sizeof(config->src_dir)) != 0 ||
         setting_string(json, "dst_dir_path", config->dst_dir, sizeof(config->dst_dir)) != 0 ||
         setting_string(json, "default_preset_path", config->default_preset, sizeof(config->default_preset)) != 0) {

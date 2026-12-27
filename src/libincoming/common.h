@@ -77,6 +77,7 @@ typedef enum { ENGINE_HANDBRAKE, ENGINE_FFMPEG } EngineChoice; /* the first is t
 typedef struct {
     char src_dir[MAX_PATH_LEN];
     char dst_dir[MAX_PATH_LEN];
+    char defaults_dir[MAX_PATH_LEN]; /* installed settings used without a settings.json; or empty */
     char default_preset[MAX_PATH_LEN];
     char handbrake_preset[MAX_PATH_LEN];
     char encode_settings[MAX_PATH_LEN]; /* preset with "ffmpeg" settings; empty: none */

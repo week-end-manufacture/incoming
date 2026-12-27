@@ -1,8 +1,10 @@
 #include "common.h"
 #include "image.h"
+#include "describe.h"
 #include "files.h"
 #include "items.h"
 #include "log.h"
+#include "paths.h"
 #include "process.h"
 #include "system.h"
 
@@ -14,6 +16,28 @@ static const char *const image_limits[][2] = {
     {"memory", "2GiB"}, {"map", "4GiB"}, {"disk", "16GiB"},
     {"width", "64KP"}, {"height", "64KP"}, {"area", "1GP"}, {"time", "600"},
 };
+
+/* Seconds ImageMagick gets to tell the sizes, which are only shown. */
+#define SIZES_SECONDS 10
+
+/* Add the resource limits to a command. Returns the new number of arguments. */
+static int add_image_limits(char **argv, int argc)
+{
+    size_t limit;
+
+    for (limit = 0; limit < sizeof(image_limits) / sizeof(image_limits[0]); limit++) {
+        argv[argc++] = "-limit";
+        argv[argc++] = (char *)image_limits[limit][0];
+        argv[argc++] = (char *)image_limits[limit][1];
+    }
+    return argc;
+}
+
+/* ImageMagick 6 (Debian 12, Ubuntu 24.04 and older) has convert and identify, but no magick. */
+static int has_only_convert(void)
+{
+    return !program_on_path("magick") && program_on_path("convert");
+}
 
 /*
  * The input argument for ImageMagick: the path with an explicit decoder
@@ -83,7 +107,6 @@ static int convert_image(const Item *item, const Config *config, const char *tem
     char input[MAX_PATH_LEN + 32];
     char *argv[40];
     int argc = 0;
-    size_t limit;
     int status;
 
     if (image_input_argument(item->src_path, item->extension, input, sizeof(input)) != 0) {
@@ -91,13 +114,8 @@ static int convert_image(const Item *item, const Config *config, const char *tem
         return -1;
     }
     snprintf(quality, sizeof(quality), "%d", config->output_quality);
-    /* ImageMagick 6 (Debian 12, Ubuntu 24.04 and older) has convert, but no magick. */
-    argv[argc++] = !program_on_path("magick") && program_on_path("convert") ? "convert" : "magick";
-    for (limit = 0; limit < sizeof(image_limits) / sizeof(image_limits[0]); limit++) {
-        argv[argc++] = "-limit";
-        argv[argc++] = (char *)image_limits[limit][0];
-        argv[argc++] = (char *)image_limits[limit][1];
-    }
+    argv[argc++] = has_only_convert() ? "convert" : "magick";
+    argc = add_image_limits(argv, argc);
     if (config->image_single_thread) {
         /* Several images convert at once; one thread each avoids oversubscribing the cores. */
         argv[argc++] = "-limit";
@@ -142,10 +160,52 @@ static int convert_image(const Item *item, const Config *config, const char *tem
     return 0;
 }
 
+/*
+ * The sizes of a source and its converted image, from their headers alone
+ * (-ping), in one go. Nothing depends on them, so whatever goes wrong only
+ * leaves them unknown.
+ */
+static void read_image_sizes(const Item *item, const char *temporary_path, ImageSizes *sizes)
+{
+    char source[MAX_PATH_LEN + 32];
+    char result[MAX_PATH_LEN + 32];
+    char output[4096];
+    char *argv[40];
+    int argc = 0;
+    char *last;
+    ImageSizes found = {0, 0, 0, 0};
+
+    memset(sizes, 0, sizeof(*sizes));
+    if (terminate_requested ||
+        image_input_argument(item->src_path, item->extension, source, sizeof(source)) != 0 ||
+        image_input_argument(temporary_path, extension_of(temporary_path), result, sizeof(result)) != 0) return;
+    if (!has_only_convert()) argv[argc++] = "magick";
+    argv[argc++] = "identify";
+    argc = add_image_limits(argv, argc);
+    argv[argc++] = "-ping";
+    argv[argc++] = "-format";
+    argv[argc++] = "%w %h\\n";
+    argv[argc++] = source;
+    argv[argc++] = result;
+    argv[argc] = NULL;
+    if (run_capture_within(argv, output, sizeof(output), SIZES_SECONDS) != 0) return;
+    /* One line per page: the first is the source's, the last the result's. */
+    while (output[0] != '\0' && output[strlen(output) - 1] == '\n') output[strlen(output) - 1] = '\0';
+    last = strrchr(output, '\n');
+    if (last == NULL || strlen(output) >= sizeof(output) - 2 ||
+        sscanf(output, "%d %d", &found.source_width, &found.source_height) != 2 ||
+        sscanf(last + 1, "%d %d", &found.result_width, &found.result_height) != 2 ||
+        found.source_width <= 0 || found.source_height <= 0 ||
+        found.result_width <= 0 || found.result_height <= 0) return;
+    *sizes = found;
+}
+
 /* Move a finished image into place, or throw away a failed one. */
-static int finish_image(Item *item, char *output_path, const char *temporary_path, int result)
+static int finish_image(Item *item, char *output_path, const char *temporary_path, int result,
+                        const ImageSizes *sizes)
 {
     struct stat info;
+    char text[DESCRIPTION_SIZE];
 
     if (result != 0) {
         discard_output(temporary_path);
@@ -157,6 +217,9 @@ static int finish_image(Item *item, char *output_path, const char *temporary_pat
     }
     if (commit_output(temporary_path, output_path) != 0) return -1;
     mark_outgoing(item, output_path, info.st_size);
+    describe_image_result(item, sizes, text, sizeof(text));
+    set_string(&item->change, text);
+    log_file_only("INFO", "Image result '%s': %s", item->dst_path, text);
     return 0;
 }
 
@@ -164,11 +227,14 @@ int process_image(Item *item, const Config *config)
 {
     char output_path[MAX_PATH_LEN];
     char temporary_path[MAX_PATH_LEN];
+    ImageSizes sizes = {0, 0, 0, 0};
     int prepared = prepare_image(item, config, output_path, temporary_path);
+    int result;
 
     if (prepared != 0) return prepared > 0 ? 0 : -1;
-    return finish_image(item, output_path, temporary_path,
-                        convert_image(item, config, temporary_path));
+    result = convert_image(item, config, temporary_path);
+    if (result == 0) read_image_sizes(item, temporary_path, &sizes);
+    return finish_image(item, output_path, temporary_path, result, &sizes);
 }
 
 /*
@@ -201,6 +267,7 @@ int decide_image_jobs(const Config *config, size_t image_count, char *reason, si
 typedef struct {
     Item *item;
     pid_t pid;
+    int sizes_fd; /* the worker writes an ImageSizes here; -1: none */
     char output_path[MAX_PATH_LEN];
     char temporary_path[MAX_PATH_LEN];
     struct timespec started_at;
@@ -210,7 +277,8 @@ typedef struct {
  * Convert every image in list with up to `jobs` worker processes. The main
  * process picks the output names (so two images never get the same one) and
  * moves each result into place; a worker only runs the converters into its
- * temporary file. Returns the number of failed images.
+ * temporary file and passes back the image sizes. Returns the number of
+ * failed images.
  */
 size_t run_image_pool(ItemList *list, const Config *config, int jobs,
                       size_t image_count, int unlink_sources)
@@ -235,6 +303,7 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
             ImageJob *job = NULL;
             pid_t child;
             int prepared;
+            int sizes_pipe[2] = {-1, -1};
 
             if (item->kind != KIND_IMAGE) continue;
             for (slot = 0; slot < jobs; slot++) {
@@ -252,6 +321,13 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
                 print_progressbar(done, image_count);
                 continue;
             }
+            if (pipe(sizes_pipe) == 0) {
+                /* A converter that outlives its worker must not keep the pipe open. */
+                fcntl(sizes_pipe[0], F_SETFD, FD_CLOEXEC);
+                fcntl(sizes_pipe[1], F_SETFD, FD_CLOEXEC);
+            } else {
+                sizes_pipe[0] = sizes_pipe[1] = -1;
+            }
             fflush(stdout);
             fflush(stderr);
             if (log_file != NULL) fflush(log_file);
@@ -259,17 +335,29 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
             if (child < 0) {
                 log_message("ERROR", "Unable to start an image worker for '%s': %s",
                             item->src_path, strerror(errno));
-                finish_image(item, job->output_path, job->temporary_path, -1);
+                if (sizes_pipe[0] >= 0) {
+                    close(sizes_pipe[0]);
+                    close(sizes_pipe[1]);
+                }
+                finish_image(item, job->output_path, job->temporary_path, -1, NULL);
                 failures++;
                 done++;
                 continue;
             }
             if (child == 0) {
+                ImageSizes sizes;
                 int i;
                 /* The worker's own converter is the only child it must stop on a signal. */
                 for (i = 0; i < MAX_VIDEO_JOBS; i++) active_video_children[i] = -1;
-                _exit(convert_image(item, config, job->temporary_path) == 0 ? 0 : 1);
+                if (convert_image(item, config, job->temporary_path) != 0) _exit(1);
+                if (sizes_pipe[1] >= 0) {
+                    read_image_sizes(item, job->temporary_path, &sizes);
+                    if (write(sizes_pipe[1], &sizes, sizeof(sizes)) < 0) _exit(0); /* only shown */
+                }
+                _exit(0);
             }
+            if (sizes_pipe[1] >= 0) close(sizes_pipe[1]);
+            job->sizes_fd = sizes_pipe[0];
             job->pid = child;
             active_video_children[slot] = child;
             if (terminate_requested) kill(child, SIGTERM);
@@ -285,6 +373,7 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
         for (slot = 0; slot < jobs; slot++) {
             ImageJob *job = &pool[slot];
             struct timespec completed_at;
+            ImageSizes sizes = {0, 0, 0, 0};
             int result;
 
             if (job->pid != finished) continue;
@@ -292,7 +381,14 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
             active_video_children[slot] = -1;
             active--;
             result = WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
-            if (finish_image(job->item, job->output_path, job->temporary_path, result) != 0) {
+            if (job->sizes_fd >= 0) {
+                /* The worker is gone, so this never waits. */
+                if (read(job->sizes_fd, &sizes, sizeof(sizes)) != (ssize_t)sizeof(sizes)) {
+                    memset(&sizes, 0, sizeof(sizes));
+                }
+                close(job->sizes_fd);
+            }
+            if (finish_image(job->item, job->output_path, job->temporary_path, result, &sizes) != 0) {
                 failures++;
             }
             if (job->item->outgoing_completed && get_monotonic_time(&completed_at) == 0) {

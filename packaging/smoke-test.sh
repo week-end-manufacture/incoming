@@ -73,6 +73,15 @@ expect zipped_zip/inner.jpg
 expect seven_7z/inner.jpg
 [ "$(cat "$work/out/docs/note.txt")" = "plain file" ]
 [ "$(stat -c '%a %Y' "$work/out/docs/note.txt")" = "$(stat -c '%a %Y' "$work/in/docs/note.txt")" ]
+# The details in the report come from the distribution's identify and ffprobe.
+# in_report LINE : LINE is a regular expression
+in_report() {
+    cat "$HOME"/.config/log/report_*.txt | grep -q "^$1" || {
+        echo "not in the report: $1" >&2; cat "$HOME"/.config/log/report_*.txt >&2; exit 1; }
+}
+in_report 'Image: PNG -> JPEG | 1600x1200 | .* -> .* (.*%)$'
+in_report 'Image: TIFF -> JPEG | 800x600 | '
+if [ $video = yes ]; then in_report 'Video: H.264 -> H.26[45] | 640x360 | .* (.*%)$'; fi
 # check_videos DIRECTORY
 check_videos() {
     for name in clip old; do

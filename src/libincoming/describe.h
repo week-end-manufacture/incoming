@@ -1,4 +1,4 @@
-/* One-line descriptions of a video: the source, what is planned, what came out. */
+/* One-line descriptions of videos and images: the source, what is planned, what came out. */
 #ifndef INCOMING_DESCRIBE_H
 #define INCOMING_DESCRIBE_H
 
@@ -16,5 +16,19 @@ void describe_handbrake_target(const EncodeSettings *settings, const MediaInfo *
                                char *out, size_t out_size);
 void describe_result(const MediaInfo *source, off_t source_size, const MediaInfo *result,
                      off_t result_size, char *out, size_t out_size);
+
+/* Width and height of an image before and after its conversion; 0: unknown. */
+typedef struct {
+    int source_width;
+    int source_height;
+    int result_width;
+    int result_height;
+} ImageSizes;
+
+long long size_change_percent(off_t before, off_t after);
+void describe_size_change(off_t before, off_t after, char *out, size_t out_size);
+void image_format_name(const char *extension, char *out, size_t out_size);
+void describe_image_target(const char *extension, int quality, char *out, size_t out_size);
+void describe_image_result(const Item *item, const ImageSizes *sizes, char *out, size_t out_size);
 
 #endif

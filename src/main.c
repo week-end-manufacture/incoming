@@ -3,6 +3,7 @@
 #include "libincoming/banner.h"
 #include "libincoming/config.h"
 #include "libincoming/configcmd.h"
+#include "libincoming/describe.h"
 #include "libincoming/files.h"
 #include "libincoming/handbrake.h"
 #include "libincoming/image.h"
@@ -83,6 +84,12 @@ static size_t convert_images(ItemList *list, Config *config, int dummy, int unli
     get_monotonic_time(&started_at);
     if (dummy || !config->image_enabled) jobs = 1;
     if (image_count > 0) log_message("INFO", "Image jobs: %d (%s)", jobs, reason);
+    if (image_count > 0 && !dummy && config->image_enabled) {
+        char target[DESCRIPTION_SIZE];
+        describe_image_target(config->output_image_ext, config->output_quality, target, sizeof(target));
+        printf("Image Process (total: %zu, jobs: %d)\n  TOBE  %s\n", image_count, jobs, target);
+        fflush(stdout);
+    }
     if (jobs > 1 && !terminate_requested) {
         config->image_single_thread = 1;
         failures += run_image_pool(list, config, jobs, image_count, unlink_sources);
@@ -99,6 +106,10 @@ static size_t convert_images(ItemList *list, Config *config, int dummy, int unli
         record_processing_time(item, &item_started_at);
         print_progressbar(++done, image_count);
         if (unlink_source_if_requested(item, unlink_sources) != 0) failures++;
+    }
+    if (image_count > 0 && !dummy && config->image_enabled) {
+        putchar('\n'); /* the progress bar's line */
+        print_image_summary(list, image_count);
     }
     print_job_done(&started_at);
     return failures;

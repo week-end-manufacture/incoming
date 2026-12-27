@@ -284,7 +284,7 @@ static void print_video_result(const VideoJob *job)
     printf("  %s\n", text);
     fflush(stdout);
     log_file_only("INFO", "Video result '%s': %s", item->dst_path, text);
-    set_string(&item->video_summary, text);
+    set_string(&item->change, text);
 }
 
 /* Move a finished conversion into place, or throw away a failed one. */

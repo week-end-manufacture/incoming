@@ -62,7 +62,7 @@ typedef struct {
     off_t outgoing_size;
     double processing_seconds;
     int outgoing_completed;
-    char *video_summary; /* what a conversion changed, for the report; NULL: nothing known */
+    char *change;        /* what the conversion of an image or video changed, for the report, or NULL */
     int archive_depth;
 } Item;
 

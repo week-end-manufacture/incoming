@@ -1,6 +1,7 @@
 #include "common.h"
 #include "report.h"
 #include "archive.h"
+#include "describe.h"
 #include "files.h"
 #include "log.h"
 #include "paths.h"
@@ -108,6 +109,123 @@ void print_plan(const ItemList *list, const Config *config, int unlink_sources)
     }
     log_message("INFO", "Dry run: %zu to convert, %zu to extract, %zu to copy, %zu skipped",
                 converted, extracted, copied, skipped);
+}
+
+/* ---- images --------------------------------------------------------------- */
+
+#define SUMMARY_FORMATS 12
+#define SUMMARY_LARGER 5
+
+/* The converted images of one source format. */
+typedef struct {
+    char change[40]; /* "PNG -> JPEG" */
+    size_t count;
+    off_t incoming;
+    off_t outgoing;
+} ImageGroup;
+
+static void add_to_group(ImageGroup *group, const Item *item)
+{
+    group->count++;
+    group->incoming += item->incoming_size;
+    group->outgoing += item->outgoing_size;
+}
+
+static void print_group(const ImageGroup *group, int name_width, int count_width)
+{
+    char sizes[DESCRIPTION_SIZE];
+
+    describe_size_change(group->incoming, group->outgoing, sizes, sizeof(sizes));
+    printf("  %-*s | %*zu %s | %s\n", name_width, group->change, count_width, group->count,
+           group->count == 1 ? "file " : "files", sizes);
+}
+
+/* List the images that grew, the ones that grew most first. */
+static void print_larger_images(const ItemList *list)
+{
+    const Item *largest[SUMMARY_LARGER];
+    size_t shown = 0;
+    size_t count = 0;
+    size_t i;
+
+    for (i = 0; i < list->count; i++) {
+        const Item *item = &list->items[i];
+        off_t growth = item->outgoing_size - item->incoming_size;
+        size_t place;
+
+        if (item->kind != KIND_IMAGE || !item->outgoing_completed ||
+            size_change_percent(item->incoming_size, item->outgoing_size) <= 0) continue;
+        count++;
+        if (shown < SUMMARY_LARGER) shown++;
+        else if (growth <= largest[shown - 1]->outgoing_size - largest[shown - 1]->incoming_size) continue;
+        for (place = shown - 1; place > 0 &&
+             growth > largest[place - 1]->outgoing_size - largest[place - 1]->incoming_size; place--) {
+            largest[place] = largest[place - 1];
+        }
+        largest[place] = item;
+    }
+    if (count == 0) return;
+    printf("  Larger than the source: %zu %s\n", count, count == 1 ? "file" : "files");
+    for (i = 0; i < shown; i++) {
+        char sizes[DESCRIPTION_SIZE];
+        describe_size_change(largest[i]->incoming_size, largest[i]->outgoing_size, sizes, sizeof(sizes));
+        printf("    %s | %s\n", largest[i]->name, sizes);
+    }
+    if (count > shown) printf("    and %zu more, see the report\n", count - shown);
+}
+
+/*
+ * What the image conversion changed: the one image in full, or a line for
+ * each source format. Every image has its own line in the log and report.
+ */
+void print_image_summary(const ItemList *list, size_t image_count)
+{
+    ImageGroup groups[SUMMARY_FORMATS];
+    ImageGroup total = {"Total", 0, 0, 0};
+    size_t group_count = 0;
+    int name_width = 0;
+    int count_width;
+    size_t i;
+    size_t j;
+
+    for (i = 0; i < list->count; i++) {
+        const Item *item = &list->items[i];
+        char before[16];
+        char after[16];
+        char change[40];
+
+        if (item->kind != KIND_IMAGE || !item->outgoing_completed) continue;
+        if (image_count == 1) {
+            if (item->change != NULL) printf("  %s\n", item->change);
+            fflush(stdout);
+            return;
+        }
+        image_format_name(item->extension, before, sizeof(before));
+        image_format_name(extension_of(item->dst_path), after, sizeof(after));
+        snprintf(change, sizeof(change), "%s -> %s", before, after);
+        for (j = 0; j < group_count && strcmp(groups[j].change, change) != 0; j++) {}
+        if (j == SUMMARY_FORMATS) {
+            /* More formats than lines: the last line takes the rest. */
+            j--;
+            snprintf(groups[j].change, sizeof(groups[j].change), "Other -> %s", after);
+        } else if (j == group_count) {
+            memset(&groups[j], 0, sizeof(groups[j]));
+            memcpy(groups[j].change, change, sizeof(change));
+            group_count++;
+        }
+        add_to_group(&groups[j], item);
+        add_to_group(&total, item);
+    }
+    if (group_count == 0) return;
+    count_width = snprintf(NULL, 0, "%zu", total.count);
+    for (j = 0; j < group_count; j++) {
+        int width = (int)strlen(groups[j].change);
+        if (width > name_width) name_width = width;
+    }
+    for (j = 0; j < group_count; j++) print_group(&groups[j], name_width, count_width);
+    if (group_count > 1) print_group(&total, name_width, count_width);
+    print_larger_images(list);
+    fflush(stdout);
 }
 
 void print_result(off_t incoming, off_t outgoing)
@@ -227,7 +345,9 @@ int write_report(const char *log_dir, const ItemList *list,
         fprintf(report, "Format: %s -> %s\n", incoming_extension, outgoing_extension);
         fprintf(report, "Size: %lld -> %lld bytes\n",
                 (long long)item->incoming_size, (long long)item->outgoing_size);
-        if (item->video_summary != NULL) fprintf(report, "Video: %s\n", item->video_summary);
+        if (item->change != NULL) {
+            fprintf(report, "%s: %s\n", item->kind == KIND_IMAGE ? "Image" : "Video", item->change);
+        }
         fprintf(report, "Processing time: %.3f seconds\n\n", item->processing_seconds);
         total_seconds += item->processing_seconds;
         outgoing_count++;

@@ -69,7 +69,8 @@ Notes on speed and hardware:
 - Preview the output structure with `--dummy`
 - Delete successfully converted or copied source files with `--unlink`
 - Write processing logs and display per-file progress
-- Show each video's format, size and bit rate before and after conversion
+- Show each video's format, size and bit rate before and after conversion, and
+  a summary of what the images became
 - Show the versions of HandBrake, ffmpeg and the other programs a run uses,
   and which of them changed since the last run
 
@@ -632,6 +633,29 @@ or takes longer than 10 seconds, HandBrake converts all the same and only the
 file sizes and settings are shown. The log gets the same lines, and the report a
 `Video:` line for each converted video.
 
+### Image Details
+
+Images are often many and quick, so the screen shows a summary: the settings
+(`TOBE`) first, then what each source format became, and the images that grew.
+
+```text
+Image Process (total: 240, jobs: 8)
+  TOBE  JPEG | quality 85
+Image Process: [██████████████████████████████████████████████████] 100.0%
+  JPEG -> JPEG | 212 files | 1.21 GB -> 540.0 MB (-56%)
+  PNG -> JPEG  |  28 files | 665.6 MB -> 72.0 MB (-89%)
+  Total        | 240 files | 1.86 GB -> 612.0 MB (-68%)
+  Larger than the source: 1 file
+    IMG_0012.jpg | 1.66 MB -> 2.01 MB (+21%)
+```
+
+- A JPEG that was already compressed more than `output_quality` asks for can
+  grow. The five that grew most are listed, with the number of the others.
+- A run with a single image shows that image instead of the summary.
+- The log and the report have a line for every image, with its width and height:
+  `Image: PNG -> JPEG | 4032x3024 | 23.57 MB -> 2.03 MB (-91%)`.
+- Images that could not be converted are not counted.
+
 ### Basic Processing
 
 ```sh
@@ -784,7 +808,7 @@ offers:
 | `image` | Convert images with ImageMagick |
 | `video` | Choose the engine, run the video jobs, show progress |
 | `handbrake`, `ffmpeg` | Build each engine's command line |
-| `describe` | Describe a video's source, settings and result in one line each |
+| `describe` | Describe the source, settings and result of videos and images in one line each |
 | `encode`, `hbpreset` | Read the video settings, or a HandBrake preset, into `EncodeSettings` |
 | `process`, `system` | Start programs, handle signals, detect hardware |
 | `files`, `paths` | Copy, move and name files safely |

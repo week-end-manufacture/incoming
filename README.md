@@ -69,6 +69,7 @@ Notes on speed and hardware:
 - Preview the output structure with `--dummy`
 - Delete successfully converted or copied source files with `--unlink`
 - Write processing logs and display per-file progress
+- Show each video's format, size and bit rate before and after conversion
 - Show the versions of HandBrake, ffmpeg and the other programs a run uses,
   and which of them changed since the last run
 
@@ -187,8 +188,9 @@ sudo apt install imagemagick handbrake-cli ffmpeg unzip 7zip
 `unzip` is included with macOS. For RAR, 7-Zip is used when there is no
 `unrar`; Debian and Ubuntu package its RAR support separately as `7zip-rar`.
 
-`ffprobe` (part of `ffmpeg`) is used by `--unlink` to check a converted video's
-duration before its source is deleted.
+`ffprobe` (part of `ffmpeg`) reads the [video details](#video-details) and is
+used by `--unlink` to check a converted video's duration before its source is
+deleted.
 
 ## Installation
 
@@ -598,6 +600,38 @@ nothing to compare with. `--dry-run` shows changes but does not save them. A
 program that does not answer within 5 seconds is shown without a version, and
 the run goes on.
 
+### Video Details
+
+For each video, incoming shows the source (`ASIS`) and what the settings make
+of it (`TOBE`) when the conversion starts, and what really changed when it is
+done:
+
+```text
+[1/12] Encoding: trip.mov ==> .mp4
+  ASIS  H.264 | 3840x2160 | 59.94 fps | 60.1 Mbps | 3.15 GB
+  TOBE  H.265 | 3840x2160 | 59.94 fps | quality 50
+[1/12] DONE trip.mov [2026-12-27 10:12:45] (processing time: 00:02:31)
+  H.264 -> H.265 | 3840x2160 | 60.1 -> 22.4 Mbps | 3.15 GB -> 1.18 GB (-63%)
+```
+
+- `TOBE` holds only what is known before encoding. The size and bit rate depend
+  on the picture, so they come with the result, read from the finished file.
+- `quality` is the scale of hardware encoders such as VideoToolbox, where higher
+  is better. `CRF` is the scale of x264, x265 and SVT-AV1, where lower is better.
+- With HandBrake, a preset that limits or crops the picture shows its limits
+  (`max 1920x1080`, `black borders cropped`), because HandBrake works out the
+  final picture itself. The ffmpeg engine shows the exact one.
+- The bit rate is that of the whole file, sound included. More than 8 bits per
+  color are named (`H.265 10-bit`), and the result shows the frame rate only
+  when it changed.
+- Several videos at once start and finish in any order, so the result repeats
+  the old values next to the new ones.
+
+The details are read with `ffprobe`. Without it, or when it cannot read a file
+or takes longer than 10 seconds, HandBrake converts all the same and only the
+file sizes and settings are shown. The log gets the same lines, and the report a
+`Video:` line for each converted video.
+
 ### Basic Processing
 
 ```sh
@@ -750,6 +784,7 @@ offers:
 | `image` | Convert images with ImageMagick |
 | `video` | Choose the engine, run the video jobs, show progress |
 | `handbrake`, `ffmpeg` | Build each engine's command line |
+| `describe` | Describe a video's source, settings and result in one line each |
 | `encode`, `hbpreset` | Read the video settings, or a HandBrake preset, into `EncodeSettings` |
 | `process`, `system` | Start programs, handle signals, detect hardware |
 | `files`, `paths` | Copy, move and name files safely |

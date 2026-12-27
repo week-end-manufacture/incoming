@@ -157,6 +157,7 @@ void free_items(ItemList *list)
     for (i = 0; i < list->count; i++) {
         free(list->items[i].src_dir); free(list->items[i].dst_dir); free(list->items[i].name);
         free(list->items[i].extension); free(list->items[i].src_path); free(list->items[i].dst_path);
+        free(list->items[i].video_summary);
     }
     free(list->items);
     memset(list, 0, sizeof(*list));

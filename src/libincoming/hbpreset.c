@@ -69,6 +69,13 @@ static void add_unsupported(EncodeSettings *settings, const char *what)
              used == 0 ? "" : ", ", what);
 }
 
+/* The same for a setting that changes the size of the picture. */
+static void add_unsupported_size(EncodeSettings *settings, const char *what)
+{
+    add_unsupported(settings, what);
+    settings->size_unknown = 1;
+}
+
 static int is_set(const JsonValue *preset, const char *key, const char *off)
 {
     char value[128] = "";
@@ -89,24 +96,24 @@ static void find_unsupported(const JsonValue *preset, EncodeSettings *settings)
     for (i = 0; i < sizeof(filters) / sizeof(filters[0]); i++) {
         if (is_set(preset, filters[i], "off")) add_unsupported(settings, filters[i]);
     }
-    if (is_set(preset, "PicturePadMode", "none")) add_unsupported(settings, "PicturePadMode");
+    if (is_set(preset, "PicturePadMode", "none")) add_unsupported_size(settings, "PicturePadMode");
     if (is_set(preset, "PictureRotate", "angle=0:hflip=0") &&
-        is_set(preset, "PictureRotate", "disable=1")) add_unsupported(settings, "PictureRotate");
+        is_set(preset, "PictureRotate", "disable=1")) add_unsupported_size(settings, "PictureRotate");
     if (is_set(preset, "PicturePAR", "auto") && is_set(preset, "PicturePAR", "loose") &&
         is_set(preset, "PicturePAR", "strict") && is_set(preset, "PicturePAR", "off")) {
-        add_unsupported(settings, "PicturePAR");
+        add_unsupported_size(settings, "PicturePAR");
     }
-    if (read_flag(preset, "PictureItuPAR", 0)) add_unsupported(settings, "PictureItuPAR");
+    if (read_flag(preset, "PictureItuPAR", 0)) add_unsupported_size(settings, "PictureItuPAR");
     if (read_flag(preset, "PictureAllowUpscaling", 0)) {
-        add_unsupported(settings, "PictureAllowUpscaling");
+        add_unsupported_size(settings, "PictureAllowUpscaling");
     }
     if (read_int(preset, "PictureForceWidth", 0) > 0 || read_int(preset, "PictureForceHeight", 0) > 0) {
-        add_unsupported(settings, "PictureForceWidth/Height");
+        add_unsupported_size(settings, "PictureForceWidth/Height");
     }
     if (!read_flag(preset, "PictureUseMaximumSize", 1)) {
-        add_unsupported(settings, "PictureUseMaximumSize off");
+        add_unsupported_size(settings, "PictureUseMaximumSize off");
     }
-    if (!read_flag(preset, "PictureKeepRatio", 1)) add_unsupported(settings, "PictureKeepRatio off");
+    if (!read_flag(preset, "PictureKeepRatio", 1)) add_unsupported_size(settings, "PictureKeepRatio off");
     if (read_flag(preset, "VideoGrayScale", 0)) add_unsupported(settings, "VideoGrayScale");
     if (read_int(preset, "VideoColorMatrixCodeOverride", 0) != 0) {
         add_unsupported(settings, "VideoColorMatrixCodeOverride");

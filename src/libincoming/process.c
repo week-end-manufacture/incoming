@@ -152,16 +152,31 @@ const char *first_program_on_path(const char *const names[])
     return names[0];
 }
 
+static long long monotonic_milliseconds(void)
+{
+    struct timespec now = {0};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
 /*
  * Run argv and keep the first out_size - 1 bytes of its standard output.
  * Standard error is discarded. Returns the exit status, or -1.
  */
 int run_capture(char *const argv[], char *out, size_t out_size)
 {
+    return run_capture_within(argv, out, out_size, 0);
+}
+
+/* run_capture(), but a program still running after seconds is stopped; 0: no limit. */
+int run_capture_within(char *const argv[], char *out, size_t out_size, int seconds)
+{
     int pipe_fds[2];
     pid_t child;
     size_t used = 0;
     int status;
+    int timed_out = 0;
+    long long deadline = monotonic_milliseconds() + seconds * 1000LL;
 
     out[0] = '\0';
     if (pipe(pipe_fds) != 0) return -1;
@@ -189,7 +204,20 @@ int run_capture(char *const argv[], char *out, size_t out_size)
     if (terminate_requested) kill(child, SIGTERM);
     for (;;) {
         char chunk[512];
-        ssize_t count = read(pipe_fds[0], chunk, sizeof(chunk));
+        ssize_t count;
+
+        if (seconds > 0) {
+            struct pollfd ready = {.fd = pipe_fds[0], .events = POLLIN};
+            long long left = deadline - monotonic_milliseconds();
+            int result = left > 0 ? poll(&ready, 1, (int)left) : 0;
+            if (result < 0 && errno == EINTR) continue;
+            if (result <= 0) {
+                kill(child, SIGKILL);
+                timed_out = 1;
+                break;
+            }
+        }
+        count = read(pipe_fds[0], chunk, sizeof(chunk));
         if (count == 0) break;
         if (count < 0) {
             if (errno == EINTR) continue;
@@ -211,7 +239,7 @@ int run_capture(char *const argv[], char *out, size_t out_size)
         }
     }
     active_child = -1;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return !timed_out && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
 /* Whether an executable named name is on PATH. */

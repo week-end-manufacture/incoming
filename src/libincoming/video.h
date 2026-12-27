@@ -12,11 +12,13 @@ typedef struct {
     int use_ffmpeg;
     int unusable;             /* ffmpeg was chosen but cannot convert; the log says why */
     char settings_source[MAX_PATH_LEN];
-    EncodeSettings settings;  /* only with use_ffmpeg */
+    int has_settings;         /* settings are known; HandBrake can also run without them */
+    EncodeSettings settings;
     FfmpegBuild ffmpeg;       /* only with use_ffmpeg */
 } VideoEngine;
 
 void select_video_engine(VideoEngine *engine, const Config *config);
+void read_handbrake_settings(VideoEngine *engine);
 void free_video_engine(VideoEngine *engine);
 const char *video_engine_name(const VideoEngine *engine);
 int decide_video_jobs(const VideoEngine *engine, size_t video_count,

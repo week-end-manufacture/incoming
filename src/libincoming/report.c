@@ -227,6 +227,7 @@ int write_report(const char *log_dir, const ItemList *list,
         fprintf(report, "Format: %s -> %s\n", incoming_extension, outgoing_extension);
         fprintf(report, "Size: %lld -> %lld bytes\n",
                 (long long)item->incoming_size, (long long)item->outgoing_size);
+        if (item->video_summary != NULL) fprintf(report, "Video: %s\n", item->video_summary);
         fprintf(report, "Processing time: %.3f seconds\n\n", item->processing_seconds);
         total_seconds += item->processing_seconds;
         outgoing_count++;

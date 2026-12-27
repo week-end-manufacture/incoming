@@ -770,12 +770,14 @@ cp "$src" "$out"
 printf 'frame=10\nfps=100.0\nout_time_us=%s\nprogress=end\n' "$seconds"
 EOF
 # ffprobe: the description in $FFPROBE_JSON, after $FFPROBE_SLEEP seconds, or
-# the duration of a finished file.
+# the duration of a finished file. $FFPROBE_JSON_OUT describes .mp4 files
+# instead, and with FFPROBE_HANG set a .mov file gets no answer.
 cat > "$FFBIN/ffprobe" <<'EOF'
 #!/bin/sh
 [ -n "${FFPROBE_SLEEP:-}" ] && sleep "$FFPROBE_SLEEP"
 case "$*" in
-*" json "*) cat "$FFPROBE_JSON" ;;
+*" json "*.mp4) cat "${FFPROBE_JSON_OUT:-$FFPROBE_JSON}" ;;
+*" json "*) [ -n "${FFPROBE_HANG:-}" ] && exec sleep 60; cat "$FFPROBE_JSON" ;;
 *short*.mp4) echo 2.0 ;;
 *) echo 10.0 ;;
 esac
@@ -950,6 +952,96 @@ mkdir -p "$T/stop"; echo v > "$T/stop/c.mov"
 pid=$!; sleep 1; kill -TERM $pid; wait $pid; status=$?
 check "stopped while reading the source: exit status 143" '[ $status -eq 143 ]'
 check "stopped: nothing encoded, source kept" '[ ! -s "$FFMPEG_ARGS" ] && [ -f "$T/stop/c.mov" ]'
+
+echo "video details: the source, the settings and the result"
+# sized FILE BYTES : a file of zeros; at 10 seconds, 1250000 bytes are 1.0 Mbps
+sized() { head -c "$2" /dev/zero > "$1"; }
+shows() { grep -qxF -- "  $1" "$WORK/stdout"; }
+T="$WORK/details"; mkdir -p "$T/in" "$T/bin"; sized "$T/in/c.mov" 2500000
+# ffprobe that hangs on the source: runs in the background, checked last
+(new_home detailslow; hb_preset
+ PATH="$FFBIN:$PATH"; FFPROBE_JSON="$WORK/plain.json"; FFPROBE_HANG=1; export PATH FFPROBE_JSON FFPROBE_HANG
+ exec "$BIN" -i "$T/in" -o "$T/hang") > "$T/hang.stdout" 2>/dev/null </dev/null &
+hang_pid=$!
+new_home details; hb_preset
+FFPROBE_JSON="$WORK/plain.json"
+FFPROBE_JSON_OUT="$WORK/out.json"; export FFPROBE_JSON_OUT
+probe_json '{"index":0,"codec_type":"video","codec_name":"hevc","width":1280,"height":720,"pix_fmt":"yuv420p10le","avg_frame_rate":"24/1"}' "$FFPROBE_JSON_OUT"
+for engine in handbrake ffmpeg; do
+    run_ffmpeg -e $engine -i "$T/in" -o "$T/$engine"; status=$?
+    check "$engine: source" '[ $status -eq 0 ] && shows "ASIS  H.264 | 1920x1080 | 30 fps | 2.0 Mbps | 2.38 MB"'
+    check "$engine: settings" 'shows "TOBE  H.264 | 1920x1080 | 30 fps | CRF 21.5"'
+    check "$engine: result, read from the finished file" \
+        'shows "H.264 -> H.265 10-bit | 1920x1080 -> 1280x720 | 30 -> 24 fps | 2.0 -> 2.0 Mbps | 2.38 MB -> 2.38 MB (0%)"'
+done
+check "all three in the log" 'log_has "Video ASIS .*c.mov.: H.264" && log_has "Video TOBE .*c.mov.: H.264" && log_has "Video result .*c.mp4.: H.264 -> H.265"'
+check "result in the report" 'grep -q "^Video: H.264 -> H.265 10-bit | 1920x1080 -> 1280x720 " "$HOME"/.config/log/report_*.txt'
+unset FFPROBE_JSON_OUT
+# A converter whose output has a size of its own.
+cat > "$T/bin/HandBrakeCLI" <<'EOF'
+#!/bin/sh
+[ "$1" = --version ] && { echo "HandBrake 1.11.2"; exit 0; }
+head -c "$HB_OUT_BYTES" /dev/zero > "$4"
+EOF
+chmod +x "$T/bin/HandBrakeCLI"
+run_sized() { (PATH="$T/bin:$FFBIN:$PATH"; HB_OUT_BYTES=$1; export PATH FFPROBE_JSON HB_OUT_BYTES; run -i "$T/in" -o "$T/sized"); }
+run_sized 1000000
+check "smaller result" 'shows "H.264 -> H.264 | 1920x1080 | 2.0 Mbps -> 800 kbps | 2.38 MB -> 976.56 KB (-60%)"'
+run_sized 2800000
+check "larger result" 'shows "H.264 -> H.264 | 1920x1080 | 2.0 -> 2.2 Mbps | 2.38 MB -> 2.67 MB (+12%)"'
+run_sized 10
+check "nothing but an empty file is -100%" 'grep -q "^  H.264 -> .*(-99%)$" "$WORK/stdout"'
+
+FFPROBE_JSON="$WORK/60.json"
+hb_preset '"PictureWidth":1920,"PictureHeight":1080,"VideoFramerate":"30","VideoFramerateMode":"pfr","PictureCropMode":0,"VideoEncoder":"x265_10bit","VideoQualityType":1,"VideoAvgBitrate":6000,'
+run_ffmpeg -i "$T/in" -o "$T/limits"
+check "HandBrake: limits, not a guessed picture" 'shows "TOBE  H.265 10-bit | max 1920x1080 | black borders cropped | max 30 fps | average 6.0 Mbps"'
+run_ffmpeg -e ffmpeg -i "$T/in" -o "$T/exact"
+check "ffmpeg: the picture it encodes" 'shows "TOBE  H.265 10-bit | 1920x1080 | 30 fps | average 6.0 Mbps"'
+hb_preset '"PictureWidth":1280,"VideoFramerate":"30","VideoFramerateMode":"vfr","VideoEncoder":"nvenc_av1","VideoQualitySlider":35,'
+run_ffmpeg -i "$T/in" -o "$T/width"
+check "HandBrake: one limit, variable frame rate kept" 'shows "TOBE  AV1 | max width 1280 | 60 fps | quality 35"'
+hb_preset '"PictureForceWidth":640,'
+run_ffmpeg -i "$T/in" -o "$T/forced"
+check "HandBrake: a size only it can work out" 'shows "TOBE  H.264 | size set by the preset | 60 fps | CRF 21.5"'
+hb_preset '"PictureCropMode":3,"PictureTopCrop":140,"PictureBottomCrop":140,'
+run_ffmpeg -i "$T/in" -o "$T/custom"
+check "HandBrake: fixed borders" 'shows "TOBE  H.264 | 3840x1880 | 60 fps | CRF 21.5"'
+hb_preset '"VideoEncoder":"vt_h265","VideoQualitySlider":50,'
+run_ffmpeg -i "$T/in" -o "$T/vt"
+if [ "$(uname -s)" != Darwin ]; then quality="CRF 24"
+elif [ "$(uname -m)" = arm64 ]; then quality="quality 50"
+else quality="average 6.0 Mbps"; fi
+check "HandBrake: the encoder really used" 'shows "TOBE  H.265 | 3840x2160 | 60 fps | $quality"'
+
+hb_preset
+run -i "$T/in" -o "$T/unreadable"; status=$?
+check "source ffprobe cannot read: converted, sizes only" \
+    '[ $status -eq 0 ] && shows "ASIS  2.38 MB" && shows "TOBE  H.264 | CRF 21.5" && shows "2.38 MB -> 2.38 MB (0%)"'
+FFPROBE_JSON="$WORK/norate.json"; probe_json "$(video_stream 1920 1080 0/0)" "$FFPROBE_JSON"
+run_ffmpeg -i "$T/in" -o "$T/norate"
+check "unknown frame rate left out" 'shows "ASIS  H.264 | 1920x1080 | 2.0 Mbps | 2.38 MB" && shows "TOBE  H.264 | 1920x1080 | CRF 21.5"'
+FFPROBE_JSON="$WORK/plain.json"
+echo '{}' > "$HOME/.config/incoming/handbrake_preset.json"
+run_ffmpeg -i "$T/in" -o "$T/nopreset"; status=$?
+check "preset without an encoder: no settings shown" '[ $status -eq 0 ] && grep -q "^  ASIS  " "$WORK/stdout" && ! grep -q "TOBE" "$WORK/stdout"'
+hb_preset
+for tool in sh head; do ln -s "$(command -v $tool)" "$T/bin/$tool"; done
+(PATH="$T/bin"; HB_OUT_BYTES=2500000; export PATH HB_OUT_BYTES; run -i "$T/in" -o "$T/without"); status=$?
+check "ffprobe not installed: converted, sizes only" \
+    '[ $status -eq 0 ] && [ -f "$T/without/c.mp4" ] && shows "ASIS  2.38 MB" && shows "2.38 MB -> 2.38 MB (0%)"'
+mkdir -p "$T/bad"; echo v > "$T/bad/broken.mov"
+run_ffmpeg -i "$T/bad" -o "$T/badout"; status=$?
+check "failed video: no result" '[ $status -eq 1 ] && grep -q "FAILED broken.mov" "$WORK/stdout" && ! grep -q -- "^  H.264 -> " "$WORK/stdout"'
+mkdir -p "$T/many"; for n in 1 2 3 4; do sized "$T/many/v$n.mov" 2500000; done
+run_ffmpeg -j 3 -i "$T/many" -o "$T/manyout"; status=$?
+check "several at once: source and settings follow their start" \
+    '[ $status -eq 0 ] && [ "$(grep -A1 "Encoding: v" "$WORK/stdout" | grep -c "^  ASIS  H.264 ")" -eq 4 ] && [ "$(grep -A1 "^  ASIS" "$WORK/stdout" | grep -c "^  TOBE  H.264 ")" -eq 4 ]'
+check "several at once: result follows its end" '[ "$(grep -A1 "DONE v" "$WORK/stdout" | grep -c "^  H.264 -> ")" -eq 4 ]'
+run_ffmpeg --dummy -i "$T/many" -o "$T/dummyout"; status=$?
+check "--dummy reads no video" '[ $status -eq 0 ] && ! grep -q "ASIS" "$WORK/stdout"'
+wait $hang_pid; status=$?
+check "ffprobe hangs: given up, converted all the same" '[ $status -eq 0 ] && [ -f "$T/hang/c.mp4" ] && grep -qx "  ASIS  2.38 MB" "$T/hang.stdout"'
 
 echo "the shipped example configuration works as installed"
 HOME="$WORK/home-shipped"; export HOME

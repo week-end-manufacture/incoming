@@ -31,7 +31,8 @@ debian | ubuntu)
 fedora)
     dnf -y -q install "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$VERSION_ID.noarch.rpm"
     # RPM Fusion's HandBrake needs its full ffmpeg instead of Fedora's ffmpeg-free.
-    dnf -y -q install --allowerasing "$(one "$DIST"/incoming-*.$other.rpm)" HandBrake-cli
+    dnf -y -q install --allowerasing "$(one "$DIST"/incoming-*.$other.rpm)" HandBrake-cli \
+        ImageMagick-heic libheif-freeworld
     ;;
 rocky | almalinux)
     dnf -y -q install epel-release
@@ -97,6 +98,8 @@ for name in phone.heic web.avif; do
     fi
 done
 echo "converted besides the usual formats: webp$heif"
+# The decoders that the README names for these are installed.
+case "$ID" in debian | ubuntu | fedora | arch | alpine) expect phone.jpg; expect web.jpg ;; esac
 expect zipped_zip/inner.jpg
 expect seven_7z/inner.jpg
 [ "$(cat "$work/out/docs/note.txt")" = "plain file" ]

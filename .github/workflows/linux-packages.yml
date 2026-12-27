@@ -2,11 +2,13 @@ name: Linux packages
 
 # Builds the deb, rpm, apk and Arch packages and a static binary for x86_64
 # and arm64, installs them on each supported distribution and converts real
-# files there. When a GitHub release is published, the files are attached to it.
+# files there. When a GitHub release is published, the files are built again
+# and attached to it.
 
 on:
   push:
-    branches: [master, develop]
+    # Not develop: its commits are tested by their pull request to master.
+    branches: [master]
   pull_request:
   release:
     types: [published]
@@ -19,7 +21,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  already-tested:
+    uses: ./.github/workflows/already-tested.yml
+    permissions:
+      actions: read # find the pull request's run
+      contents: read
+    with:
+      workflow: linux-packages.yml
+
   build:
+    needs: already-tested
+    if: needs.already-tested.outputs.tested != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -57,6 +69,8 @@ jobs:
           if-no-files-found: error
 
   install:
+    # A release is made from master, whose files were installed before the merge.
+    if: github.event_name != 'release'
     needs: build
     strategy:
       fail-fast: false
@@ -106,8 +120,6 @@ jobs:
 
   attach:
     if: github.event_name == 'release'
-    # Not the install jobs: they ran before the merge, and a distribution's
-    # mirror being down should not keep the files off the release.
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10

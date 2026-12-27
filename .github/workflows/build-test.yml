@@ -2,7 +2,8 @@ name: Build and test
 
 on:
   push:
-    branches: [master, develop]
+    # Not develop: its commits are tested by their pull request to master.
+    branches: [master]
   pull_request:
 
 permissions:
@@ -13,7 +14,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  already-tested:
+    uses: ./.github/workflows/already-tested.yml
+    permissions:
+      actions: read # find the pull request's run
+      contents: read
+    with:
+      workflow: build-test.yml
+
   build-test:
+    needs: already-tested
+    if: needs.already-tested.outputs.tested != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -36,6 +47,8 @@ jobs:
     # run the whole test suite in separate builds: UBSan writes its reports
     # to files only when it runs on its own. Reports go to files, so one from
     # a run whose exit status a test expects to be non-zero still fails the job.
+    needs: already-tested
+    if: needs.already-tested.outputs.tested != 'true'
     strategy:
       fail-fast: false
       matrix:

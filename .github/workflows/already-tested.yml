@@ -1,0 +1,58 @@
+name: Already tested
+
+# Called by the test workflows. Merging a pull request pushes the same files to
+# master that the pull request's own run has tested, so a second run would only
+# repeat it. "tested" is true when the calling workflow has such a run: one that
+# passed, or one that is still going, because a merge does not stop it. In every
+# other case, and when GitHub does not answer, it is false and the tests run.
+
+on:
+  workflow_call:
+    inputs:
+      workflow:
+        description: File name of the calling workflow
+        required: true
+        type: string
+    outputs:
+      tested:
+        description: Whether a pull request run covers the pushed files
+        value: ${{ jobs.check.outputs.tested }}
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tested: ${{ steps.check.outputs.tested }}
+    steps:
+      - name: Look for a pull request run of the same files
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW: ${{ inputs.workflow }}
+        run: |
+          covering_run() {
+            [ "$GITHUB_EVENT_NAME" = push ] || return 1
+            api="repos/$GITHUB_REPOSITORY"
+            # The second parent of a merge commit is the head of the pull request.
+            head=$(gh api "$api/commits/$GITHUB_SHA" --jq '.parents[1].sha // empty') || return 1
+            [ -n "$head" ] || return 1
+            merged_files=$(gh api "$api/commits/$GITHUB_SHA" --jq .commit.tree.sha) || return 1
+            tested_files=$(gh api "$api/commits/$head" --jq .commit.tree.sha) || return 1
+            [ "$merged_files" = "$tested_files" ] || return 1
+            run=$(gh api "$api/actions/workflows/$WORKFLOW/runs?event=pull_request&head_sha=$head" \
+              --jq 'first(.workflow_runs[] | select(.conclusion == "success"
+                or .status == "queued" or .status == "in_progress") | .html_url) // empty') || return 1
+            [ -n "$run" ]
+          }
+          if covering_run; then
+            echo "tested=true" >> "$GITHUB_OUTPUT"
+            echo "Not repeated: these files are tested in $run" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "tested=false" >> "$GITHUB_OUTPUT"
+            echo "No pull request run covers these files, so the tests run."
+          fi

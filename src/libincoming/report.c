@@ -245,24 +245,6 @@ void print_image_summary(const ItemList *list, size_t image_count)
     fflush(stdout);
 }
 
-void print_result(off_t incoming, off_t outgoing)
-{
-    char incoming_size[64];
-    char outgoing_size[64];
-    char completed_at[32];
-
-    format_size(incoming, incoming_size, sizeof(incoming_size));
-    format_size(outgoing, outgoing_size, sizeof(outgoing_size));
-    format_current_timestamp(completed_at, sizeof(completed_at));
-    printf("=IC END OF PROGRAM=================\n"
-           "=RESULT============================\n"
-           "=COMPLETED AT:[%s]=================\n"
-           "=INCOMING SIZE:[%s]================\n"
-           "=OUTGOING SIZE:[%s]================\n"
-           "===================================\n",
-           completed_at, incoming_size, outgoing_size);
-}
-
 #define REPORT_KEEP 100
 
 static int compare_strings(const void *left, const void *right)
@@ -301,10 +283,10 @@ static void prune_reports(const char *log_dir)
     path_stack_free(&reports);
 }
 
-int write_report(const char *log_dir, const ItemList *list,
-                 off_t incoming, off_t outgoing)
+/* Write the report into log_dir. Its path goes to report_path, or "" when it failed. */
+int write_report(const char *log_dir, const ItemList *list, const RunSummary *summary,
+                 char *report_path, size_t report_path_size)
 {
-    char report_path[MAX_PATH_LEN];
     char timestamp[32];
     char generated_at[32];
     FILE *report;
@@ -325,11 +307,12 @@ int write_report(const char *log_dir, const ItemList *list,
         int fd = -1;
         for (attempt = 1; attempt <= 100 && fd < 0; attempt++) {
             int written = attempt == 1 ?
-                snprintf(report_path, sizeof(report_path), "%s/report_%s.txt", log_dir, timestamp) :
-                snprintf(report_path, sizeof(report_path), "%s/report_%s_%d.txt", log_dir,
+                snprintf(report_path, report_path_size, "%s/report_%s.txt", log_dir, timestamp) :
+                snprintf(report_path, report_path_size, "%s/report_%s_%d.txt", log_dir,
                          timestamp, attempt);
-            if (written < 0 || written >= (int)sizeof(report_path)) {
+            if (written < 0 || (size_t)written >= report_path_size) {
                 log_message("ERROR", "Report path is too long");
+                report_path[0] = '\0';
                 return -1;
             }
             fd = open(report_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
@@ -340,12 +323,13 @@ int write_report(const char *log_dir, const ItemList *list,
     }
     if (report == NULL) {
         log_message("ERROR", "Unable to write report '%s': %s", report_path, strerror(errno));
+        report_path[0] = '\0';
         return -1;
     }
     fprintf(report, "Incoming report\n");
     fprintf(report, "Generated at: %s\n", generated_at);
-    fprintf(report, "Incoming size: %lld bytes\n", (long long)incoming);
-    fprintf(report, "Outgoing size: %lld bytes\n", (long long)outgoing);
+    fprintf(report, "Incoming size: %lld bytes\n", (long long)summary->incoming.bytes);
+    fprintf(report, "Outgoing size: %lld bytes\n", (long long)summary->outgoing.bytes);
     fprintf(report, "\nOutgoing files\n");
     fprintf(report, "===============\n");
     for (i = 0; i < list->count; i++) {
@@ -377,9 +361,10 @@ int write_report(const char *log_dir, const ItemList *list,
             outgoing_count == 0 ? 0.0 : total_seconds / (double)outgoing_count);
     if (fclose(report) != 0) {
         log_message("ERROR", "Unable to finish report '%s': %s", report_path, strerror(errno));
+        report_path[0] = '\0';
         return -1;
     }
-    log_message("INFO", "Report written: %s", report_path);
+    log_file_only("INFO", "Report written: %s", report_path);
     prune_reports(log_dir);
     return 0;
 }

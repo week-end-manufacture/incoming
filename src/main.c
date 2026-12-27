@@ -13,6 +13,7 @@
 #include "libincoming/paths.h"
 #include "libincoming/process.h"
 #include "libincoming/report.h"
+#include "libincoming/summary.h"
 #include "libincoming/video.h"
 #include "libincoming/version.h"
 
@@ -164,6 +165,52 @@ static size_t convert_videos(ItemList *list, const VideoEngine *engine, int dumm
     return run_video_pool(list, engine, jobs, video_count, unlink_sources);
 }
 
+/* How much there is to do, before it starts. */
+static void print_incoming(const ItemList *list, const Config *config)
+{
+    RunSummary summary;
+    char size[32];
+
+    summarize_items(list, config, &summary);
+    format_size(summary.incoming.bytes, size, sizeof(size));
+    log_message("INFO", "incoming: %zu %s, %s", summary.incoming.files,
+                summary.incoming.files == 1 ? "file" : "files", size);
+}
+
+/* Write the log and report of a finished run and show its summary. Returns -1 without a report. */
+static int finish_run(const ItemList *list, const Config *config, time_t started_at, int unlink_sources,
+                      size_t failures, const char *log_dir, const char *log_path)
+{
+    RunSummary summary;
+    RunInfo run = {started_at, time(NULL), terminate_requested != 0, unlink_sources, NULL, log_path};
+    char report_path[MAX_PATH_LEN];
+    size_t i;
+    int result;
+
+    summarize_items(list, config, &summary);
+    log_file_only("INFO", "Outgoing: %zu files", summary.outgoing.files);
+    for (i = 0; i < list->count; i++) {
+        const Item *item = &list->items[i];
+        if (!item->outgoing_completed) continue;
+        log_file_only("INFO", "Outgoing: '%s' (from '%s', %lld bytes)",
+                      item->dst_path, item->src_path, (long long)item->outgoing_size);
+    }
+    if (terminate_requested) {
+        log_message("WARNING", "Termination requested; writing partial report");
+    }
+    log_file_only("INFO", "Result incoming=%lld outgoing=%lld converted=%zu kept=%zu copied=%zu skipped=%zu missing=%zu",
+                  (long long)summary.incoming.bytes, (long long)summary.outgoing.bytes,
+                  summary.converted, summary.kept, summary.copied, summary.skipped.files, summary.missing.files);
+    result = write_report(log_dir, list, &summary, report_path, sizeof(report_path));
+    /* Errors first, so that the summary is what stays in view. */
+    if (failures > 0) {
+        log_message("ERROR", "%zu file(s) failed; see the log for details", failures);
+    }
+    run.report_path = report_path;
+    print_summary(list, config, &summary, &run);
+    return result;
+}
+
 int main(int argc, char **argv)
 {
     Config config;
@@ -187,6 +234,7 @@ int main(int argc, char **argv)
     size_t failures = 0;
     char source_parent[MAX_PATH_LEN];
     const char *source_name = NULL;
+    time_t started_at = time(NULL);
 
     if (argc > 1 && strcmp(argv[1], "config") == 0) return run_config_command(argc - 2, argv + 2);
     for (i = 1; i < argc; i++) {
@@ -447,7 +495,7 @@ int main(int argc, char **argv)
     }
     build_item_list(&config, source_parent, source_name, source_root != NULL,
                     !dummy && !dry_run, &list, &failures);
-    log_message("INFO", "Incoming list (%zu files)", list.count);
+    print_incoming(&list, &config);
     for (i = 0; (size_t)i < list.count; i++) {
         log_file_only("INFO", "Incoming: '%s' (%lld bytes)",
                     list.items[i].src_path, (long long)list.items[i].incoming_size);
@@ -463,47 +511,16 @@ int main(int argc, char **argv)
     failures += convert_images(&list, &config, dummy, unlink_sources);
     failures += copy_other_files(&list, dummy, unlink_sources);
     failures += convert_videos(&list, &engine, dummy, unlink_sources);
-    {
-        size_t outgoing_count = 0;
-
-        for (i = 0; (size_t)i < list.count; i++) {
-            if (list.items[i].outgoing_completed) outgoing_count++;
-        }
-        log_message("INFO", "Outgoing list (%zu files)", outgoing_count);
-        for (i = 0; (size_t)i < list.count; i++) {
-            const Item *item = &list.items[i];
-            if (!item->outgoing_completed) continue;
-            log_file_only("INFO", "Outgoing: '%s' (from '%s', %lld bytes)",
-                        item->dst_path, item->src_path, (long long)item->outgoing_size);
-        }
-    }
     if (unlink_sources && source_root != NULL) {
         remove_empty_source_directories(source_root);
     }
-    {
-        off_t incoming = 0, outgoing = 0;
-        for (i = 0; (size_t)i < list.count; i++) {
-            incoming += list.items[i].incoming_size;
-            if (list.items[i].outgoing_completed) outgoing += list.items[i].outgoing_size;
-        }
-        if (terminate_requested) {
-            log_message("WARNING", "Termination requested; writing partial report");
-        }
-        print_result(incoming, outgoing);
-        log_message("INFO", "Result incoming=%lld outgoing=%lld",
-                    (long long)incoming, (long long)outgoing);
-        if (write_report(log_dir, &list, incoming, outgoing) != 0) {
-            free_items(&list);
-            if (log_file != NULL) fclose(log_file);
-            return EXIT_FAILURE;
-        }
+    if (finish_run(&list, &config, started_at, unlink_sources, failures, log_dir, log_path) != 0 &&
+        failures == 0) {
+        failures = 1; /* no report: the exit status tells */
     }
     free_items(&list);
     path_set_free(&reserved_outputs);
     free_video_engine(&engine);
-    if (failures > 0) {
-        log_message("ERROR", "%zu file(s) failed; see the log for details", failures);
-    }
     if (log_file != NULL) fclose(log_file);
     if (terminate_requested) return 128 + terminate_requested;
     return failures > 0 ? EXIT_FAILURE : EXIT_SUCCESS;

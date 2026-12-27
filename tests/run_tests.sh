@@ -1459,6 +1459,59 @@ if [ "$(uname -s)" != Darwin ]; then
     check "folder shown" 'grep -q "Settings: $HOME/.config/incoming" "$WORK/stdout"'
 fi
 
+echo "the summary at the end"
+new_home summary
+T="$WORK/summary"; mkdir -p "$T/in/sub"
+line() { grep -qxE "  $1" "$WORK/stdout"; } # LINE, a regular expression, is a whole line of the summary
+day='[0-9]{4}-[0-9]{2}-[0-9]{2}'; clock='[0-9]{2}:[0-9]{2}:[0-9]{2}'
+sized "$T/in/shrink1.png" 4096; sized "$T/in/sub/shrink2.jpg" 2048; sized "$T/in/grow.jpg" 1024; sized "$T/in/v.mp4" 1024
+sized "$T/in/note.txt" 1024
+run -i "$T/in" -o "$T/out"; status=$?
+check "files counted at the start, without \"list\"" 'grep -qx "incoming: 5 files, 9.00 KB" "$WORK/stderr" && ! grep -qi "list (" "$WORK/stdout" "$WORK/stderr"'
+check "sizes and files line up" \
+    '[ $status -eq 0 ] && line "incoming   9\.00 KB   5 files" && line "outgoing   6\.00 KB   5 files  \(3 converted · 1 kept · 1 copied\)"'
+check "saved" 'line "saved      3\.00 KB   -33%"'
+check "time" 'line "time       $day $clock → ($day )?$clock  \([0-9]+s\)"'
+check "report, from the home directory" \
+    'line "report     ~/\.config/log/report_[0-9_]+\.txt" && [ -f "$HOME/$(sed -n "s|^  report     ~/||p" "$WORK/stdout")" ]'
+check "nothing after it, and nothing twice" \
+    '[ "$(tail -1 "$WORK/stdout" | cut -c1-8)" = "  report" ] && ! grep -q "END OF PROGRAM\|=RESULT" "$WORK/stdout" && ! grep -q "Report written\|Result incoming" "$WORK/stderr"'
+check "no lines without a reason" '! line "(failed|skipped|sources|log|unfinished) .*"'
+check "same in the log" 'log_has "Result incoming=9216 outgoing=6144 converted=3 kept=1 copied=1 skipped=0 missing=0" && log_has "Report written: $HOME"'
+mkdir -p "$T/grown"; sized "$T/grown/grow.png" 1024
+run -i "$T/grown" -o "$T/grownout"
+check "one file, larger than before" 'line "outgoing   2\.00 KB   1 file  \(1 converted\)" && line "added      1\.00 KB   \+100%"'
+mkdir -p "$T/plain"; sized "$T/plain/a.txt" 1024
+run -i "$T/plain" -o "$T/plainout"
+check "only copies: nothing to compare" 'line "outgoing   1\.00 KB   1 file  \(1 copied\)" && ! line "(saved|added) .*"'
+mkdir -p "$T/bad"; for n in 1 2 3 4 5 6 7; do sized "$T/bad/broken$n.jpg" 1024; done; sized "$T/bad/shrink.jpg" 2048
+run -i "$T/bad" -o "$T/badout"; status=$?
+check "failed files are no saving" '[ $status -eq 1 ] && line "saved      1\.00 KB   -50%" && line "failed     7\.00 KB   7 files"'
+check "five named, the others counted" \
+    '[ "$(grep -c "^             broken[1-7]\.jpg$" "$WORK/stdout")" -eq 5 ] && line "           and 2 more, see the log"'
+check "where the log is" 'line "log        ~/\.config/log/incoming\.log"'
+cp -R "$T/in" "$T/moved"; sized "$T/moved/broken.jpg" 1024
+run -u -i "$T/moved" -o "$T/movedout"
+check "--unlink: sources removed" 'line "sources    5 removed" && line "failed      1\.00 KB   1 file"'
+run --dummy -i "$T/in" -o "$T/dummyout"; status=$?
+check "--dummy" '[ $status -eq 0 ] && line "outgoing   5 dummy files" && ! line "(saved|added|failed) .*"'
+sed 's/"image_process_toggle":true/"image_process_toggle":false/' "$HOME/.config/incoming/preset/preset.json" > "$HOME/.config/incoming/preset/off.json"
+run -p off -i "$T/in" -o "$T/offout"; status=$?
+check "processing off: skipped, not failed" '[ $status -eq 0 ] && line "skipped    7\.00 KB   3 files  \(image processing is off\)" && ! line "failed .*"'
+mkdir -p "$T/zip"; (cd "$T/in" && zip -q "$T/zip/a.zip" note.txt shrink1.png)
+run -i "$T/zip" -o "$T/zipout"
+check "an extracted archive is not counted next to its files" 'line "incoming   5\.00 KB   2 files  \(1 archive extracted\)" && line "outgoing   3\.00 KB   2 files  .*"'
+mkdir -p "$T/stop"; sized "$T/stop/a.mp4" 1024; sized "$T/stop/b.jpg" 1024
+HB_SLEEP=3 "$BIN" -i "$T/stop" -o "$T/stopout" </dev/null >"$WORK/stdout" 2>"$WORK/stderr" &
+pid=$!; sleep 1; kill -TERM $pid; wait $pid; status=$?
+check "interrupted" '[ $status -eq 143 ] && grep -qx "Summary (interrupted)" "$WORK/stdout" && line "unfinished 1\.00 KB   1 file" && line "           a.mp4"'
+if [ "$(id -u)" -ne 0 ]; then
+    chmod 500 "$HOME/.config/log"
+    run -i "$T/plain" -o "$T/noreport"; status=$?
+    chmod 700 "$HOME/.config/log"
+    check "no report: summary without it, status 1" '[ $status -eq 1 ] && line "incoming .*" && ! line "report .*"'
+fi
+
 echo "the log rotates and old reports are pruned"
 new_home logs
 T="$WORK/logs"; mkdir -p "$T/in" "$HOME/.config/log"

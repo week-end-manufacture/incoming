@@ -726,6 +726,31 @@ This is done only when the original is as good as the conversion:
 An original keeps its EXIF orientation instead of being turned upright. To
 always convert, run `incoming config set keep_original_if_larger off`.
 
+### Summary
+
+Every run ends with what it came to:
+
+```text
+Summary
+  incoming   34.78 GB   25 files
+  outgoing   16.58 GB   25 files  (23 converted · 2 kept)
+  saved      18.20 GB   -52%
+  time       2026-12-27 13:15:02 → 14:26:21  (1h 11m 19s)
+  report     ~/.config/log/report_20261227_142621.txt
+```
+
+- `kept` are originals used because converting made them larger (see
+  [Larger Results](#larger-results)), and `copied` are files copied as they are.
+- `saved` compares the output with the sources that have one, so a failed file
+  never looks like space that was saved. It reads `added` when the output is
+  larger, and is left out when nothing was converted.
+- An extracted archive is not counted itself, only the files from it.
+- More lines appear only when there is something to say: `failed` with the names
+  of up to five files, `skipped` for images or videos whose processing is off,
+  `sources` with `--unlink`, and `log` when it has details about a problem.
+- A run stopped with Ctrl-C shows `Summary (interrupted)`, and the files it did
+  not get to as `unfinished`.
+
 ### Basic Processing
 
 ```sh
@@ -812,7 +837,7 @@ Only the specified file is processed.
 4. Recursively scan the input directory, if the input is a directory. If the
    output directory is inside the input directory, it is skipped.
 5. Process images first, followed by other files and then videos.
-6. Print a summary of incoming and outgoing sizes.
+6. Write the report and print a [summary](#summary).
 
 If the input and output directories are the same, the program uses a directory
 with `[IC]` prepended to the original directory name. For example, an input
@@ -888,6 +913,7 @@ offers:
 | `process`, `system` | Start programs, handle signals, detect hardware |
 | `exif` | Repair the EXIF data that older ImageMagick versions write |
 | `files`, `paths` | Copy, move and name files safely |
+| `summary` | Count what a run came to and show it at the end |
 | `log`, `report`, `banner` | Output |
 
 A new `.c` file in `src/libincoming/` is compiled without changes to the

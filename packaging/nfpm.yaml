@@ -52,6 +52,7 @@ overrides:
   rpm:
     recommends:
       - ImageMagick
+      - ImageMagick-heic
       - HandBrake-cli
       - /usr/bin/ffprobe
       - unzip
@@ -74,6 +75,7 @@ overrides:
   archlinux:
     depends:
       - imagemagick
+      - libheif
       - handbrake-cli
       - ffmpeg
       - unzip

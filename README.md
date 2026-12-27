@@ -101,8 +101,13 @@ come from HEIC, AVIF or WebP.
   are, with a warning, and do not count as failed. When metadata is to be
   removed they do fail, and nothing is written for them. Not every ImageMagick
   has the decoders; Homebrew's has them all. Where HEIC files are only copied,
-  this adds the decoder: `sudo apt install libheif-plugin-libde265` on Debian
-  and Ubuntu, or `libheif-freeworld` from RPM Fusion on Fedora.
+  install the decoder:
+
+  | Distribution | Command |
+  | --- | --- |
+  | Debian, Ubuntu | `sudo apt install libheif-plugin-libde265` |
+  | Fedora | `sudo dnf install ImageMagick-heic libheif-freeworld`, with [RPM Fusion](https://rpmfusion.org/Configuration) |
+  | Arch Linux | `sudo pacman -S libheif` |
 
 ### Videos
 

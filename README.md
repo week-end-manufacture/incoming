@@ -480,6 +480,13 @@ says why.
 When HandBrakeCLI is not installed, ffmpeg stands in for it with the same
 HandBrake preset, and the log says so.
 
+ffmpeg also converts single videos whose AAC audio has gaps, that is, stretches
+the file holds no sound for. When HandBrake copies such a track it closes the
+gaps, so everything after them is heard too early. ffmpeg keeps them, and the
+same HandBrake preset applies. The log names these videos. Only MP4 and MOV
+files tell enough to find the gaps, from half a second in total. Without
+ffmpeg, HandBrake converts them and the log warns about the sound.
+
 If the HandBrake preset path is relative, `$HOME` is prepended. An example
 preset is included at:
 

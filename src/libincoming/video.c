@@ -98,6 +98,22 @@ static int load_ffmpeg_engine(VideoEngine *engine, char *reason, size_t reason_s
     return result;
 }
 
+/* Make engine convert with ffmpeg; returns what load_ffmpeg_engine() does. */
+static int use_ffmpeg_engine(VideoEngine *engine, char *reason, size_t reason_size)
+{
+    int result = -1;
+
+    if (!ffmpeg_installed()) {
+        snprintf(reason, reason_size, "ffmpeg and ffprobe are not both installed");
+    } else {
+        result = load_ffmpeg_engine(engine, reason, reason_size);
+    }
+    engine->use_ffmpeg = 1;
+    engine->unusable = result < 0;
+    engine->has_settings = result >= 0;
+    return result;
+}
+
 /*
  * What HandBrake is going to do, to show it; after read_handbrake_choice().
  * HandBrakeCLI reads the preset itself, so a preset that says less than
@@ -133,15 +149,7 @@ void select_video_engine(VideoEngine *engine, const Config *config)
         if (program_on_path("HandBrakeCLI") || !ffmpeg_installed()) return;
         log_message("WARNING", "HandBrakeCLI is not installed; using ffmpeg instead");
     }
-    if (!ffmpeg_installed()) {
-        snprintf(reason, sizeof(reason), "ffmpeg and ffprobe are not both installed");
-        result = -1;
-    } else {
-        result = load_ffmpeg_engine(engine, reason, sizeof(reason));
-    }
-    engine->use_ffmpeg = 1;
-    engine->unusable = result < 0;
-    engine->has_settings = result >= 0;
+    result = use_ffmpeg_engine(engine, reason, sizeof(reason));
     if (result < 0) log_message("ERROR", "ffmpeg cannot convert the videos: %s", reason);
     if (result > 0) log_message("WARNING", "ffmpeg converts, but %s", reason);
 }
@@ -160,6 +168,7 @@ const char *video_engine_name(const VideoEngine *engine)
 
 typedef struct {
     Item *item;
+    const VideoEngine *engine;
     ArgList command;
     MediaInfo source;    /* width 0: unknown */
     Picture picture;     /* what ffmpeg encodes */
@@ -217,9 +226,45 @@ static int prepare_video(VideoJob *job, const VideoEngine *engine)
     return 0;
 }
 
-/* Build the command that converts the job's item into its temporary file. */
-static int build_video_command(VideoJob *job, const VideoEngine *engine, int hw_decode)
+/*
+ * The engine of the run, except for a video whose copied audio has gaps:
+ * HandBrake closes those, so all sound after a gap comes too early, or it
+ * drops frames to keep up. ffmpeg keeps them. stand_in is loaded by the first
+ * such video.
+ */
+static void choose_job_engine(VideoJob *job, const VideoEngine *engine, VideoEngine *stand_in)
 {
+    char reason[1024] = "";
+    double gaps;
+
+    job->engine = engine;
+    if (engine->use_ffmpeg) return;
+    probe_media(job->item->src_path, &job->source, DESCRIBE_SECONDS);
+    if (!engine->has_settings) return;
+    gaps = copied_audio_gaps(&engine->settings, &job->source);
+    if (gaps <= 0) return;
+    if (stand_in->config == NULL) {
+        stand_in->config = engine->config;
+        if (use_ffmpeg_engine(stand_in, reason, sizeof(reason)) != 0) {
+            log_message("WARNING", "ffmpeg %s: %s", stand_in->unusable ?
+                        "cannot convert videos with gaps in their audio" :
+                        "converts videos with gaps in their audio, but", reason);
+        }
+    }
+    if (stand_in->unusable) {
+        log_message("WARNING", "'%s' has gaps of %.1f s in its audio, which HandBrake closes; "
+                    "the sound of the output may not match its picture", job->item->src_path, gaps);
+        return;
+    }
+    log_message("WARNING", "'%s' has gaps of %.1f s in its audio, which HandBrake would close; "
+                "converting it with ffmpeg", job->item->src_path, gaps);
+    job->engine = stand_in;
+}
+
+/* Build the command that converts the job's item into its temporary file. */
+static int build_video_command(VideoJob *job, int hw_decode)
+{
+    const VideoEngine *engine = job->engine;
     size_t i;
     char text[2048];
     size_t used = 0;
@@ -239,7 +284,6 @@ static int build_video_command(VideoJob *job, const VideoEngine *engine, int hw_
         build_ffmpeg_command(&job->command, &engine->settings, &engine->ffmpeg, &job->source,
                              job->item->src_path, job->temporary_path, hw_decode, &job->picture);
     } else {
-        probe_media(job->item->src_path, &job->source, DESCRIBE_SECONDS);
         build_handbrake_command(&job->command, engine->config, job->item->src_path, job->temporary_path);
     }
     text[0] = '\0';
@@ -253,8 +297,9 @@ static int build_video_command(VideoJob *job, const VideoEngine *engine, int hw_
 }
 
 /* Show the source as it is and what the settings make of it, before the encoder starts. */
-static void print_video_plan(const VideoJob *job, const VideoEngine *engine)
+static void print_video_plan(const VideoJob *job)
 {
+    const VideoEngine *engine = job->engine;
     char text[DESCRIPTION_SIZE];
 
     describe_source(&job->source, job->item->incoming_size, text, sizeof(text));
@@ -478,7 +523,7 @@ static void read_ffmpeg_line(VideoJob *job)
 }
 
 /* Split a job's output into lines and keep its latest status. */
-static void video_job_consume(VideoJob *job, const VideoEngine *engine, const char *chunk, ssize_t length)
+static void video_job_consume(VideoJob *job, const char *chunk, ssize_t length)
 {
     ssize_t index;
     for (index = 0; index < length; index++) {
@@ -486,7 +531,7 @@ static void video_job_consume(VideoJob *job, const VideoEngine *engine, const ch
         if (character == '\r' || character == '\n') {
             if (job->line_length > 0) {
                 job->line[job->line_length] = '\0';
-                if (engine->use_ffmpeg) read_ffmpeg_line(job);
+                if (job->engine->use_ffmpeg) read_ffmpeg_line(job);
                 else read_handbrake_line(job);
                 job->line_length = 0;
             }
@@ -536,11 +581,11 @@ static void print_pool_status(VideoJob *jobs, int slots, int active, unsigned in
 }
 
 /* Reap a job whose output pipe closed. Returns 0 when the converter succeeded. */
-static int reap_video_job(VideoJob *job, const VideoEngine *engine, size_t slot)
+static int reap_video_job(VideoJob *job, size_t slot)
 {
     int status = 0;
 
-    if (job->line_length > 0) video_job_consume(job, engine, "\n", 1);
+    if (job->line_length > 0) video_job_consume(job, "\n", 1);
     close(job->fd);
     while (waitpid(job->pid, &status, 0) < 0) {
         if (errno != EINTR) {
@@ -558,18 +603,18 @@ static int reap_video_job(VideoJob *job, const VideoEngine *engine, size_t slot)
  * can stop it halfway. Like HandBrake, decode those in software instead.
  * Returns 0 when the job is running again.
  */
-static int retry_in_software(VideoJob *job, const VideoEngine *engine, size_t slot)
+static int retry_in_software(VideoJob *job, size_t slot)
 {
     if (!job->hw_decode || terminate_requested) return -1;
     log_message("WARNING", "Hardware decoding failed for '%s' (%s); trying again in software",
                 job->item->src_path, job->last_status);
     discard_output(job->temporary_path);
-    if (build_video_command(job, engine, 0) != 0) return -1;
+    if (build_video_command(job, 0) != 0) return -1;
     return start_video_job(job, slot);
 }
 
 /* Move a finished job's result into place, or report its failure. */
-static int complete_video_job(VideoJob *job, const VideoEngine *engine, int result,
+static int complete_video_job(VideoJob *job, int result,
                               size_t video_count, int unlink_sources)
 {
     struct timespec completed_at;
@@ -580,7 +625,7 @@ static int complete_video_job(VideoJob *job, const VideoEngine *engine, int resu
     if (result != 0 && terminate_requested) {
         log_message("WARNING", "Stopped while converting '%s'", job->item->src_path);
     } else if (result != 0) {
-        log_message("ERROR", "%s process failed: %s", video_engine_name(engine), job->last_status);
+        log_message("ERROR", "%s process failed: %s", video_engine_name(job->engine), job->last_status);
     }
     if (get_monotonic_time(&completed_at) != 0) completed_at = job->started_at;
     format_current_timestamp(completed_timestamp, sizeof(completed_timestamp));
@@ -605,6 +650,7 @@ size_t run_video_pool(ItemList *list, const VideoEngine *engine, int jobs,
                       size_t video_count, int unlink_sources)
 {
     VideoJob *pool = calloc(MAX_VIDEO_JOBS, sizeof(*pool));
+    VideoEngine stand_in;    /* ffmpeg in a run with HandBrake; config NULL: not needed yet */
     size_t next = 0;
     size_t started = 0;
     size_t failures = 0;
@@ -616,6 +662,7 @@ size_t run_video_pool(ItemList *list, const VideoEngine *engine, int jobs,
         perror("calloc");
         exit(EXIT_FAILURE);
     }
+    memset(&stand_in, 0, sizeof(stand_in));
     for (slot = 0; slot < MAX_VIDEO_JOBS; slot++) {
         pool[slot].pid = -1;
         pool[slot].fd = -1;
@@ -653,9 +700,10 @@ size_t run_video_pool(ItemList *list, const VideoEngine *engine, int jobs,
             printf("[%zu/%zu] Encoding: %s ==> %s\n", job->number, video_count,
                    item->name, engine->config->output_video_ext);
             fflush(stdout);
+            choose_job_engine(job, engine, &stand_in);
             prepared = get_monotonic_time(&job->started_at) != 0 ||
-                       build_video_command(job, engine, engine->config->hw_decode) != 0 ? -1 : 0;
-            if (prepared == 0) print_video_plan(job, engine);
+                       build_video_command(job, engine->config->hw_decode) != 0 ? -1 : 0;
+            if (prepared == 0) print_video_plan(job);
             if (prepared != 0 || start_video_job(job, (size_t)slot) != 0) {
                 if (finish_video(item, job->output_path, job->temporary_path, -1) != 0) failures++;
                 job->pid = -1;
@@ -687,7 +735,7 @@ size_t run_video_pool(ItemList *list, const VideoEngine *engine, int jobs,
                 char chunk[1024];
                 ssize_t bytes_read = read(job->fd, chunk, sizeof(chunk));
                 if (bytes_read > 0) {
-                    video_job_consume(job, engine, chunk, bytes_read);
+                    video_job_consume(job, chunk, bytes_read);
                 } else if (bytes_read == 0) {
                     finished = 1;
                 } else if (errno != EINTR && errno != EAGAIN) {
@@ -696,9 +744,9 @@ size_t run_video_pool(ItemList *list, const VideoEngine *engine, int jobs,
                 }
             }
             if (finished) {
-                int result = reap_video_job(job, engine, (size_t)fd_slots[slot]);
-                if (result != 0 && retry_in_software(job, engine, (size_t)fd_slots[slot]) == 0) continue;
-                if (complete_video_job(job, engine, result, video_count, unlink_sources) != 0) failures++;
+                int result = reap_video_job(job, (size_t)fd_slots[slot]);
+                if (result != 0 && retry_in_software(job, (size_t)fd_slots[slot]) == 0) continue;
+                if (complete_video_job(job, result, video_count, unlink_sources) != 0) failures++;
                 active--;
             }
         }
@@ -706,6 +754,7 @@ size_t run_video_pool(ItemList *list, const VideoEngine *engine, int jobs,
     }
     clear_status_line();
     for (slot = 0; slot < MAX_VIDEO_JOBS; slot++) arg_list_free(&pool[slot].command);
+    free_video_engine(&stand_in);
     free(pool);
     return failures;
 }

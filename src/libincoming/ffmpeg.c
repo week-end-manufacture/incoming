@@ -7,6 +7,8 @@
 #define PROBE_OUTPUT_SIZE (512 * 1024)
 #define CROP_SAMPLES 10
 #define LARGEST_SIDE 16384
+/* Seconds; the start and end of a track without gaps can be off by a few frames. */
+#define SMALLEST_AUDIO_GAP 0.5
 
 /*
  * The containers a video file may really be, whatever its name says. Without
@@ -142,6 +144,8 @@ static void add_track(MediaTrack *tracks, int *count, const JsonValue *stream)
              member_text(member(stream, "tags"), "language"));
     track->channels = (int)member_number(stream, "channels");
     track->sample_rate = (int)member_number(stream, "sample_rate");
+    track->duration = member_number(stream, "duration");
+    track->frames = member_number(stream, "nb_frames");
 }
 
 static void read_color(const JsonValue *stream, const char *key, char *out, size_t out_size)
@@ -730,6 +734,40 @@ static int may_copy(const EncodeSettings *settings, const AudioTarget *target, c
         if (*copy == ',') copy++;
     }
     return 0;
+}
+
+/*
+ * Seconds of an AAC track that hold no sound: every frame lasts equally long,
+ * so a track that claims more than its frames add up to has gaps between
+ * them. 0 when there are none or the file does not count its frames, which
+ * only MP4 and MOV files do.
+ */
+static double audio_gaps(const MediaTrack *track)
+{
+    int samples = strncmp(track->profile, "HE-AAC", 6) == 0 ? 2048 :
+                  strcmp(track->profile, "LC") == 0 ? 1024 : 0;
+    double gaps;
+
+    if (strcmp(track->codec, "aac") != 0 || samples == 0 || track->sample_rate <= 0 ||
+        track->frames <= 0) return 0;
+    gaps = track->duration - track->frames * samples / track->sample_rate;
+    return gaps >= SMALLEST_AUDIO_GAP ? gaps : 0;
+}
+
+/* The longest audio_gaps() of the tracks these settings copy instead of encoding. */
+double copied_audio_gaps(const EncodeSettings *settings, const MediaInfo *info)
+{
+    double longest = 0;
+    int i;
+    int j;
+
+    for (i = 0; i < info->audio_count; i++) {
+        double gaps = audio_gaps(&info->audio[i]);
+        for (j = 0; j < settings->audio_count; j++) {
+            if (gaps > longest && may_copy(settings, &settings->audio[j], &info->audio[i])) longest = gaps;
+        }
+    }
+    return longest;
 }
 
 /* The encoder when a track cannot be copied: the same codec if there is one. */

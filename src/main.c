@@ -126,7 +126,7 @@ static int copy_item(Item *item, int unlink_sources)
         item->state = STATE_DELETED;
         printf("✓ Moved: %s\n", item->src_path);
         fflush(stdout);
-        log_message("INFO", "Moved source file '%s' to '%s'", item->src_path, output_path);
+        log_file_only("INFO", "Moved source file '%s' to '%s'", item->src_path, output_path);
         return 0;
     }
     if (copy_file(item->src_path, output_path) != 0 ||
@@ -452,7 +452,10 @@ int main(int argc, char **argv)
         snprintf(config.handbrake_preset, sizeof(config.handbrake_preset), "%s", preset_path);
     }
     select_video_engine(&engine, &config);
-    if (config.video_enabled && !dummy && !engine.use_ffmpeg) read_handbrake_choice(&config);
+    if (config.video_enabled && !dummy && !engine.use_ffmpeg) {
+        read_handbrake_choice(&config);
+        read_handbrake_settings(&engine);
+    }
     report_modules(&config, log_dir, !dry_run);
     print_process_start(&engine, log_path);
     if (S_ISREG(source_info.st_mode)) {

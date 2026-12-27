@@ -37,6 +37,16 @@ double software_quality(const char *encoder)
     return strncmp(encoder, "x264", 4) == 0 ? 22 : strncmp(encoder, "svt_av1", 7) == 0 ? 30 : 24;
 }
 
+/* The constant quality to encode with; negative: the bitrate counts instead. */
+double constant_quality(const EncodeSettings *settings)
+{
+#if defined(__APPLE__) && !defined(__aarch64__)
+    /* Intel Macs have no constant quality mode; HandBrake uses the bitrate there. */
+    if (strncmp(settings->encoder, "vt_", 3) == 0) return -1;
+#endif
+    return settings->quality;
+}
+
 /* Encode with a software encoder at its usual speed and quality instead. */
 void use_software_encoder(EncodeSettings *settings, const char *encoder)
 {

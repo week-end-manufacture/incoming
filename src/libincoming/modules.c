@@ -285,7 +285,7 @@ static int module_used(const Config *config, int module)
 {
     switch (module) {
     case MODULE_HANDBRAKE: return config->video_enabled && config->video_engine == ENGINE_HANDBRAKE;
-    case MODULE_FFMPEG: return config->video_enabled; /* its ffprobe checks HandBrake's videos too */
+    case MODULE_FFMPEG: return config->video_enabled; /* its ffprobe reads and checks HandBrake's videos too */
     case MODULE_IMAGEMAGICK: return config->image_enabled;
     case MODULE_EXIFTOOL: return config->image_enabled && config->remove_gps_exif;
     case MODULE_UNZIP:

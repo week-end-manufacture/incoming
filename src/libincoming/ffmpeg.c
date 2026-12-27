@@ -159,6 +159,7 @@ static void read_video_stream(MediaInfo *info, const JsonValue *stream)
     int turns;
 
     info->video_index = (int)member_number(stream, "index");
+    snprintf(info->codec, sizeof(info->codec), "%.31s", member_text(stream, "codec_name"));
     info->width = (int)member_number(stream, "width");
     info->height = (int)member_number(stream, "height");
     snprintf(info->pixel_format, sizeof(info->pixel_format), "%.31s", member_text(stream, "pix_fmt"));
@@ -171,7 +172,10 @@ static void read_video_stream(MediaInfo *info, const JsonValue *stream)
     if (info->frame_rate < 1 || info->frame_rate > 1000) {
         info->frame_rate = member_ratio(stream, "r_frame_rate");
     }
-    if (info->frame_rate < 1 || info->frame_rate > 1000) info->frame_rate = 30;
+    if (info->frame_rate < 1 || info->frame_rate > 1000) {
+        info->frame_rate = 30;
+        info->frame_rate_unknown = 1;
+    }
     info->interlaced = strcmp(order, "tt") == 0 || strcmp(order, "bb") == 0 ||
                        strcmp(order, "tb") == 0 || strcmp(order, "bt") == 0;
     /* A display matrix can also only mirror the picture, which reads as rotation 0. */
@@ -185,8 +189,17 @@ static void read_video_stream(MediaInfo *info, const JsonValue *stream)
     }
 }
 
-/* Returns -1 when the file has no video ffmpeg can read. */
-int probe_media(const char *path, MediaInfo *info)
+static void clear_media_info(MediaInfo *info)
+{
+    memset(info, 0, sizeof(*info));
+    info->video_index = -1;
+}
+
+/*
+ * Returns -1, with info empty (width 0), when the file has no video ffmpeg can
+ * read or ffprobe takes longer than seconds (0: no limit).
+ */
+int probe_media(const char *path, MediaInfo *info, int seconds)
 {
     ArgList command = {0};
     JsonValue *root = NULL;
@@ -196,8 +209,7 @@ int probe_media(const char *path, MediaInfo *info)
     char *output = malloc(PROBE_OUTPUT_SIZE);
     int status;
 
-    memset(info, 0, sizeof(*info));
-    info->video_index = -1;
+    clear_media_info(info);
     if (output == NULL) return -1;
     arg_list_add(&command, "ffprobe");
     arg_list_add(&command, "-v");
@@ -209,7 +221,7 @@ int probe_media(const char *path, MediaInfo *info)
     arg_list_add(&command, "-of");
     arg_list_add(&command, "json");
     arg_list_addf(&command, "file:%s", path);
-    status = run_capture(command.argv, output, PROBE_OUTPUT_SIZE);
+    status = run_capture_within(command.argv, output, PROBE_OUTPUT_SIZE, seconds);
     arg_list_free(&command);
     if (status == 0) root = json_parse(output, error, sizeof(error));
     free(output);
@@ -231,8 +243,10 @@ int probe_media(const char *path, MediaInfo *info)
         }
     }
     json_free(root);
-    return info->video_index >= 0 && info->width > 0 && info->height > 0 &&
-           info->width <= LARGEST_SIDE && info->height <= LARGEST_SIDE ? 0 : -1;
+    if (info->video_index >= 0 && info->width > 0 && info->height > 0 &&
+        info->width <= LARGEST_SIDE && info->height <= LARGEST_SIDE) return 0;
+    clear_media_info(info);
+    return -1;
 }
 
 /* ---- picture -------------------------------------------------------------- */
@@ -404,7 +418,7 @@ static void add_filter(char *filters, size_t size, const char *format, ...)
     va_end(args);
 }
 
-static int limits_frame_rate(const EncodeSettings *settings, const MediaInfo *info)
+int limits_frame_rate(const EncodeSettings *settings, const MediaInfo *info)
 {
     return settings->frame_rate > 0 && info->frame_rate > settings->frame_rate + 0.01;
 }
@@ -448,15 +462,41 @@ static void add_color_filter(const MediaInfo *info, char *filters, size_t size)
                info->color_transfer[0] != '\0' ? info->color_transfer : "bt709", matrix);
 }
 
+/*
+ * The picture inside the borders in crop (top, bottom, left, right), scaled as
+ * the settings ask. Borders that leave no picture are set to 0.
+ */
+static void plan_picture(const EncodeSettings *settings, const MediaInfo *info, int crop[4],
+                         Picture *picture)
+{
+    int width = info->width - crop[2] - crop[3];
+    int height = info->height - crop[0] - crop[1];
+
+    if (crop[0] < 0 || crop[1] < 0 || crop[2] < 0 || crop[3] < 0 || width < 32 || height < 32) {
+        memset(crop, 0, 4 * sizeof(crop[0]));
+        width = info->width;
+        height = info->height;
+    }
+    output_size(settings, info, width, height, &picture->width, &picture->height);
+    picture->frame_rate = output_frame_rate(settings, info);
+}
+
+/* What the settings make of a source, as far as that is known without looking for black borders. */
+void expected_picture(const EncodeSettings *settings, const MediaInfo *info, Picture *picture)
+{
+    int crop[4] = {0, 0, 0, 0};
+
+    if (settings->crop_mode == CROP_CUSTOM) memcpy(crop, settings->crop, sizeof(crop));
+    plan_picture(settings, info, crop, picture);
+}
+
 /* Everything that happens to the picture between decoder and encoder. */
 static void video_filters(const EncodeSettings *settings, const MediaInfo *info,
-                          const char *source, char *filters, size_t size)
+                          const char *source, char *filters, size_t size, Picture *picture)
 {
     int crop[4] = {0, 0, 0, 0};
     int cropped_width;
     int cropped_height;
-    int width;
-    int height;
 
     filters[0] = '\0';
     add_color_filter(info, filters, size);
@@ -473,21 +513,16 @@ static void video_filters(const EncodeSettings *settings, const MediaInfo *info,
     } else if (settings->crop_mode != CROP_NONE && info->duration > 0) {
         detect_crop(source, info, settings->crop_mode == CROP_LOOSE, crop);
     }
+    plan_picture(settings, info, crop, picture);
     cropped_width = info->width - crop[2] - crop[3];
     cropped_height = info->height - crop[0] - crop[1];
-    if (crop[0] < 0 || crop[1] < 0 || crop[2] < 0 || crop[3] < 0 ||
-        cropped_width < 32 || cropped_height < 32) {
-        memset(crop, 0, sizeof(crop));
-        cropped_width = info->width;
-        cropped_height = info->height;
-    }
     if (cropped_width != info->width || cropped_height != info->height) {
         add_filter(filters, size, "crop=%d:%d:%d:%d", cropped_width, cropped_height, crop[2], crop[0]);
     }
-    output_size(settings, info, cropped_width, cropped_height, &width, &height);
-    if (width != cropped_width || height != cropped_height) {
+    if (picture->width != cropped_width || picture->height != cropped_height) {
         /* scale also adjusts the pixel aspect ratio, so the shape stays exact. */
-        add_filter(filters, size, "scale=%d:%d:flags=lanczos+accurate_rnd", width, height);
+        add_filter(filters, size, "scale=%d:%d:flags=lanczos+accurate_rnd", picture->width,
+                   picture->height);
     }
     if (settings->square_pixels && info->pixel_aspect != 1) add_filter(filters, size, "setsar=1");
 }
@@ -534,14 +569,10 @@ static void add_video_encoder(ArgList *command, const EncodeSettings *settings,
     int twelve_bit = strstr(settings->encoder, "12bit") != NULL;
     int hevc = strstr(settings->encoder, "265") != NULL;
     int rounded_rate = (int)(output_frame_rate(settings, info) + 0.5);
-    double quality = settings->quality;
+    double quality = constant_quality(settings);
 
     arg_list_add(command, "-c:v");
     arg_list_add(command, encoder);
-#if defined(__APPLE__) && !defined(__aarch64__)
-    /* Intel Macs have no constant quality mode; HandBrake uses the bitrate there. */
-    if (videotoolbox) quality = -1;
-#endif
     if (videotoolbox) {
         /* hw_frames stay on the media engine, which already holds them in the right format. */
         if (!hw_frames) {
@@ -910,9 +941,11 @@ static void add_subtitles(ArgList *command, const EncodeSettings *settings, cons
 
 /* ---- the whole command ---------------------------------------------------- */
 
+/* picture tells what the encoder gets. */
 void build_ffmpeg_command(ArgList *command, const EncodeSettings *settings,
                           const FfmpegBuild *build, const MediaInfo *info,
-                          const char *source, const char *output, int hw_decode)
+                          const char *source, const char *output, int hw_decode,
+                          Picture *picture)
 {
     static const char *const start[] = {
         "ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-nostats", "-progress", "pipe:1", "-y", NULL
@@ -920,7 +953,7 @@ void build_ffmpeg_command(ArgList *command, const EncodeSettings *settings,
     char filters[512];
     int hw_frames = 0;
 
-    video_filters(settings, info, source, filters, sizeof(filters));
+    video_filters(settings, info, source, filters, sizeof(filters), picture);
     arg_list_add_all(command, start);
 #if defined(__APPLE__)
     if (hw_decode) {

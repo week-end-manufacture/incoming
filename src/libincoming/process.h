@@ -25,6 +25,7 @@ pid_t fork_program(void);
 void redirect_stdin_to_null(void);
 int run_process(char *const argv[]);
 int run_capture(char *const argv[], char *out, size_t out_size);
+int run_capture_within(char *const argv[], char *out, size_t out_size, int seconds);
 int program_on_path(const char *name);
 const char *first_program_on_path(const char *const names[]);
 

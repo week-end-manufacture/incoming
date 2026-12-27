@@ -1,5 +1,6 @@
 #include "common.h"
 #include "video.h"
+#include "describe.h"
 #include "encode.h"
 #include "ffmpeg.h"
 #include "files.h"
@@ -11,6 +12,8 @@
 
 /* Lines of ffmpeg output kept in the log per video; a damaged file can print thousands. */
 #define MAX_LOGGED_MESSAGES 20
+/* Seconds ffprobe gets for what is only shown; no conversion waits longer for it. */
+#define DESCRIBE_SECONDS 10
 
 /* ---- choosing the engine -------------------------------------------------- */
 
@@ -96,6 +99,23 @@ static int load_ffmpeg_engine(VideoEngine *engine, char *reason, size_t reason_s
 }
 
 /*
+ * What HandBrake is going to do, to show it; after read_handbrake_choice().
+ * HandBrakeCLI reads the preset itself, so a preset that says less than
+ * expected here is no error.
+ */
+void read_handbrake_settings(VideoEngine *engine)
+{
+    const Config *config = engine->config;
+
+    if (config->handbrake_encoder[0] == '\0') return;
+    if (load_handbrake_preset(config->handbrake_preset, &engine->settings) != 0) return;
+    if (config->encoder_fallback != NULL) {
+        use_software_encoder(&engine->settings, config->encoder_fallback);
+    }
+    engine->has_settings = 1;
+}
+
+/*
  * HandBrake, unless the preset or -e asks for ffmpeg. ffmpeg is never replaced
  * by HandBrake, so an update of HandBrake cannot reach its results. ffmpeg
  * stands in for a HandBrake that is not installed.
@@ -121,6 +141,7 @@ void select_video_engine(VideoEngine *engine, const Config *config)
     }
     engine->use_ffmpeg = 1;
     engine->unusable = result < 0;
+    engine->has_settings = result >= 0;
     if (result < 0) log_message("ERROR", "ffmpeg cannot convert the videos: %s", reason);
     if (result > 0) log_message("WARNING", "ffmpeg converts, but %s", reason);
 }
@@ -140,6 +161,8 @@ const char *video_engine_name(const VideoEngine *engine)
 typedef struct {
     Item *item;
     ArgList command;
+    MediaInfo source;    /* width 0: unknown */
+    Picture picture;     /* what ffmpeg encodes */
     int hw_decode;       /* the running ffmpeg decodes on the media engine */
     double duration;     /* of the source, for ffmpeg's percentage; 0: unknown */
     pid_t pid;
@@ -205,18 +228,18 @@ static int build_video_command(VideoJob *job, const VideoEngine *engine, int hw_
     job->hw_decode = 0;
     job->duration = 0;
     if (engine->use_ffmpeg) {
-        MediaInfo info;
-        if (probe_media(job->item->src_path, &info) != 0) {
+        if (probe_media(job->item->src_path, &job->source, 0) != 0) {
             log_message("ERROR", "ffprobe finds no readable video in '%s'", job->item->src_path);
             return -1;
         }
 #if defined(__APPLE__)
         job->hw_decode = hw_decode;
 #endif
-        job->duration = info.duration;
-        build_ffmpeg_command(&job->command, &engine->settings, &engine->ffmpeg, &info,
-                             job->item->src_path, job->temporary_path, hw_decode);
+        job->duration = job->source.duration;
+        build_ffmpeg_command(&job->command, &engine->settings, &engine->ffmpeg, &job->source,
+                             job->item->src_path, job->temporary_path, hw_decode, &job->picture);
     } else {
+        probe_media(job->item->src_path, &job->source, DESCRIBE_SECONDS);
         build_handbrake_command(&job->command, engine->config, job->item->src_path, job->temporary_path);
     }
     text[0] = '\0';
@@ -227,6 +250,41 @@ static int build_video_command(VideoJob *job, const VideoEngine *engine, int hw_
     }
     log_file_only("INFO", "Video command:%s", text);
     return 0;
+}
+
+/* Show the source as it is and what the settings make of it, before the encoder starts. */
+static void print_video_plan(const VideoJob *job, const VideoEngine *engine)
+{
+    char text[DESCRIPTION_SIZE];
+
+    describe_source(&job->source, job->item->incoming_size, text, sizeof(text));
+    printf("  ASIS  %s\n", text);
+    log_file_only("INFO", "Video ASIS '%s': %s", job->item->src_path, text);
+    if (engine->has_settings) {
+        if (engine->use_ffmpeg) {
+            describe_target(&engine->settings, &job->source, &job->picture, text, sizeof(text));
+        } else {
+            describe_handbrake_target(&engine->settings, &job->source, text, sizeof(text));
+        }
+        printf("  TOBE  %s\n", text);
+        log_file_only("INFO", "Video TOBE '%s': %s", job->item->src_path, text);
+    }
+    fflush(stdout);
+}
+
+/* Show what became of the video, read from the finished file. */
+static void print_video_result(const VideoJob *job)
+{
+    Item *item = job->item;
+    MediaInfo output;
+    char text[DESCRIPTION_SIZE];
+
+    probe_media(item->dst_path, &output, DESCRIBE_SECONDS);
+    describe_result(&job->source, item->incoming_size, &output, item->outgoing_size, text, sizeof(text));
+    printf("  %s\n", text);
+    fflush(stdout);
+    log_file_only("INFO", "Video result '%s': %s", item->dst_path, text);
+    set_string(&item->video_summary, text);
 }
 
 /* Move a finished conversion into place, or throw away a failed one. */
@@ -444,6 +502,7 @@ static void clear_status_line(void)
 {
     if (last_status_width > 0) {
         printf("\r%*s\r", last_status_width, "");
+        fflush(stdout); /* before anything on standard error */
         last_status_width = 0;
     }
 }
@@ -517,6 +576,7 @@ static int complete_video_job(VideoJob *job, const VideoEngine *engine, int resu
     char completed_timestamp[32];
     char processing_time[32];
 
+    clear_status_line();
     if (result != 0 && terminate_requested) {
         log_message("WARNING", "Stopped while converting '%s'", job->item->src_path);
     } else if (result != 0) {
@@ -525,13 +585,13 @@ static int complete_video_job(VideoJob *job, const VideoEngine *engine, int resu
     if (get_monotonic_time(&completed_at) != 0) completed_at = job->started_at;
     format_current_timestamp(completed_timestamp, sizeof(completed_timestamp));
     format_elapsed_time(&job->started_at, &completed_at, processing_time, sizeof(processing_time));
-    clear_status_line();
     printf("[%zu/%zu] %s %s [%s] (processing time: %s)\n", job->number, video_count,
            result == 0 ? "DONE" : "FAILED", job->item->name, completed_timestamp, processing_time);
     fflush(stdout);
     result = finish_video(job->item, job->output_path, job->temporary_path, result);
     if (job->item->outgoing_completed) {
         job->item->processing_seconds = elapsed_seconds(&job->started_at, &completed_at);
+        print_video_result(job);
     }
     if (unlink_source_if_requested(job->item, unlink_sources) != 0) result = -1;
     return result;
@@ -593,9 +653,10 @@ size_t run_video_pool(ItemList *list, const VideoEngine *engine, int jobs,
             printf("[%zu/%zu] Encoding: %s ==> %s\n", job->number, video_count,
                    item->name, engine->config->output_video_ext);
             fflush(stdout);
-            if (get_monotonic_time(&job->started_at) != 0 ||
-                build_video_command(job, engine, engine->config->hw_decode) != 0 ||
-                start_video_job(job, (size_t)slot) != 0) {
+            prepared = get_monotonic_time(&job->started_at) != 0 ||
+                       build_video_command(job, engine, engine->config->hw_decode) != 0 ? -1 : 0;
+            if (prepared == 0) print_video_plan(job, engine);
+            if (prepared != 0 || start_video_job(job, (size_t)slot) != 0) {
                 if (finish_video(item, job->output_path, job->temporary_path, -1) != 0) failures++;
                 job->pid = -1;
                 continue;

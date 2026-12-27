@@ -63,6 +63,7 @@ typedef struct {
     TrackSelection subtitle_selection;
     char subtitle_languages[256];
 
+    int size_unknown;     /* settings only HandBrake can apply change the size */
     char unsupported[256]; /* settings only HandBrake can apply; empty: none */
 } EncodeSettings;
 
@@ -73,5 +74,6 @@ int load_encode_settings(const char *path, const char *output_extension, EncodeS
 const char *software_encoder_for(const char *encoder);
 void use_software_encoder(EncodeSettings *settings, const char *encoder);
 double software_quality(const char *encoder);
+double constant_quality(const EncodeSettings *settings);
 
 #endif

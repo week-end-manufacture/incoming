@@ -821,6 +821,9 @@ non-zero exit status. Successfully extracted archives and dummy files are not
 considered eligible for deletion. Back up important files before using this
 option.
 
+Subdirectories of the input that are empty afterwards are removed too. The
+input directory itself is kept.
+
 ### Process a Single File
 
 ```sh

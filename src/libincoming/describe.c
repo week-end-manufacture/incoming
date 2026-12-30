@@ -145,6 +145,16 @@ static void add_quality(const EncodeSettings *settings, char *out, size_t out_si
     }
 }
 
+void describe_encoding(const EncodeSettings *settings, char *out, size_t out_size)
+{
+    char codec[64];
+
+    out[0] = '\0';
+    format_target_codec(settings, codec, sizeof(codec));
+    add_field(out, out_size, "%s", codec);
+    add_quality(settings, out, out_size);
+}
+
 void describe_source(const MediaInfo *source, off_t size, char *out, size_t out_size)
 {
     char text[64];

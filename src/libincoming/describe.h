@@ -10,6 +10,8 @@
 
 /* A MediaInfo with width 0 is unknown; whatever is not known is left out. */
 void describe_source(const MediaInfo *source, off_t size, char *out, size_t out_size);
+/* The part of the settings that every video shares: "H.265 | CRF 24". */
+void describe_encoding(const EncodeSettings *settings, char *out, size_t out_size);
 void describe_target(const EncodeSettings *settings, const MediaInfo *source, const Picture *picture,
                      char *out, size_t out_size);
 void describe_handbrake_target(const EncodeSettings *settings, const MediaInfo *source,

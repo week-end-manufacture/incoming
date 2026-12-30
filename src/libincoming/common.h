@@ -67,6 +67,7 @@ typedef struct {
     int outgoing_completed;
     OutputKind output;
     char *change;        /* what the conversion of an image or video changed, for the report, or NULL */
+    char *problem;       /* the first error met while handling it, for the report, or NULL */
     int archive_depth;
 } Item;
 

@@ -110,10 +110,10 @@ in_report() {
     cat "$HOME"/.config/log/report_*.txt | grep -q "^$1" || {
         echo "not in the report: $1" >&2; cat "$HOME"/.config/log/report_*.txt >&2; exit 1; }
 }
-in_report 'Image: PNG -> JPEG | 1600x1200 | .* -> .* (.*%)$'
-in_report 'Image: TIFF -> JPEG | 800x600 | '
-in_report 'Image: TIFF -> JPEG | 2 pages | 400x300 | '
-if [ $video = yes ]; then in_report 'Video: H.264 -> H.26[45] | 640x360 | .* (.*%)$'; fi
+in_report '    PNG -> JPEG | 1600x1200 | .* -> .* (.*%) | '
+in_report '    TIFF -> JPEG | 800x600 | '
+in_report '    TIFF -> JPEG | 2 pages | 400x300 | '
+if [ $video = yes ]; then in_report '    H.264 -> H.26[45] | 640x360 | .* (.*%) | '; fi
 # check_videos DIRECTORY
 check_videos() {
     for name in clip old; do

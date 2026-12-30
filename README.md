@@ -675,8 +675,8 @@ done:
 
 The details are read with `ffprobe`. Without it, or when it cannot read a file
 or takes longer than 10 seconds, HandBrake converts all the same and only the
-file sizes and settings are shown. The log gets the same lines, and the report a
-`Video:` line for each converted video.
+file sizes and settings are shown. The log gets the same lines, and the
+[report](#report) the result of each video.
 
 ### Image Details
 
@@ -699,8 +699,8 @@ Image Process: [█████████████████████�
 - Images whose original was kept because converting made it larger are counted
   in a line of their own; see [Larger Results](#larger-results).
 - A run with a single image shows that image instead of the summary.
-- The log and the report have a line for every image, with its width and height:
-  `Image: PNG -> JPEG | 4032x3024 | 23.57 MB -> 2.03 MB (-91%)`.
+- The log and the [report](#report) have a line for every image, with its width
+  and height: `PNG -> JPEG | 4032x3024 | 23.57 MB -> 2.03 MB (-91%)`.
 - An image with several pages counts as one file, with the size of all its pages.
 - Images that could not be converted are not counted.
 
@@ -750,6 +750,58 @@ Summary
   `sources` with `--unlink`, and `log` when it has details about a problem.
 - A run stopped with Ctrl-C shows `Summary (interrupted)`, and the files it did
   not get to as `unfinished`.
+
+### Report
+
+The report has the whole run in one file: when it ran and with which settings,
+the summary, what went wrong and why, and then every file, sorted by its path.
+
+```text
+incoming report
+===============
+Status       completed, 1 file failed
+Started      2026-12-27 13:15:02 +0900
+Finished     2026-12-27 14:26:21 +0900
+Duration     1h 11m 19s
+
+Source       /Users/you/Incoming
+Destination  /Users/you/Outgoing
+Preset       /Users/you/.config/incoming/preset/preset.json
+Images       JPEG | quality 85
+Videos       H.265 | quality 50 | HandBrake | /Users/you/.config/incoming/handbrake_preset.json
+Log          /Users/you/.config/log/incoming.log
+Version      1.3.0
+
+Summary
+-------
+  incoming   3.17 GB   3 files
+  outgoing   1.18 GB   2 files  (2 converted)
+  saved      1.99 GB   -63%
+  failed     1.20 MB   1 file
+
+Problems | 1 file
+-----------------
+  clips/broken.mov
+    failed: ffprobe finds no readable video in '/Users/you/Incoming/clips/broken.mov'
+
+Videos | 1 file | 3.15 GB -> 1.18 GB (-63%) | 1h 10m 2s of processing
+---------------------------------------------------------------------
+  trip.mov -> trip.mp4
+    H.264 -> H.265 | 3840x2160 | 60.1 -> 22.4 Mbps | 3.15 GB -> 1.18 GB (-63%) | 1h 10m 2s
+
+Images | 1 file | 23.57 MB -> 2.03 MB (-91%) | 0.4s of processing
+-----------------------------------------------------------------
+  2026/scan.png -> 2026/scan.jpg
+    PNG -> JPEG | 4032x3024 | 23.57 MB -> 2.03 MB (-91%) | 0.4s
+```
+
+- Paths are given below the source and destination folders.
+- `Problems` also lists files that have an output: an archive that could not be
+  extracted and was copied, or a source that `--unlink` kept, with the reason.
+- Files converted at the same time each count in full, so the processing time of
+  a part can be longer than the run.
+- Copied, skipped and unfinished files and extracted archives have parts of
+  their own. Parts without files are left out.
 
 ### Basic Processing
 

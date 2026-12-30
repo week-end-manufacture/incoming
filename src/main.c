@@ -102,11 +102,13 @@ static size_t convert_images(ItemList *list, Config *config, int dummy, int unli
 
         if (item->kind != KIND_IMAGE) continue;
         get_monotonic_time(&item_started_at);
+        forget_error();
         if (dummy) create_dummy(item);
         else if (process_image(item, config, unlink_sources) != 0) failures++;
         record_processing_time(item, &item_started_at);
         print_progressbar(++done, image_count);
         if (unlink_source_if_requested(item, unlink_sources) != 0) failures++;
+        keep_problem(item);
     }
     if (image_count > 0 && !dummy && config->image_enabled) {
         putchar('\n'); /* the progress bar's line */
@@ -128,10 +130,12 @@ static size_t copy_other_files(ItemList *list, int dummy, int unlink_sources)
 
         if (item->kind == KIND_IMAGE || item->kind == KIND_VIDEO || item->state != STATE_INCOMING) continue;
         get_monotonic_time(&started_at);
+        forget_error();
         if (dummy) create_dummy(item);
         else if (copy_item(item, unlink_sources) != 0) failures++;
         record_processing_time(item, &started_at);
         if (unlink_source_if_requested(item, unlink_sources) != 0) failures++;
+        keep_problem(item);
     }
     return failures;
 }
@@ -168,26 +172,28 @@ static size_t convert_videos(ItemList *list, const VideoEngine *engine, int dumm
 /* How much there is to do, before it starts. */
 static void print_incoming(const ItemList *list, const Config *config)
 {
+    RunInfo run = {0};
     RunSummary summary;
     char size[32];
 
-    summarize_items(list, config, &summary);
+    run.config = config;
+    summarize_items(list, &run, &summary);
     format_size(summary.incoming.bytes, size, sizeof(size));
     log_message("INFO", "incoming: %zu %s, %s", summary.incoming.files,
                 summary.incoming.files == 1 ? "file" : "files", size);
 }
 
 /* Write the log and report of a finished run and show its summary. Returns -1 without a report. */
-static int finish_run(const ItemList *list, const Config *config, time_t started_at, int unlink_sources,
+static int finish_run(const ItemList *list, const VideoEngine *engine, time_t started_at, int unlink_sources,
                       size_t failures, const char *log_dir, const char *log_path)
 {
     RunSummary summary;
-    RunInfo run = {started_at, time(NULL), terminate_requested != 0, unlink_sources, NULL, log_path};
+    RunInfo run = {engine->config, started_at, time(NULL), terminate_requested != 0, unlink_sources, NULL, log_path};
     char report_path[MAX_PATH_LEN];
     size_t i;
     int result;
 
-    summarize_items(list, config, &summary);
+    summarize_items(list, &run, &summary);
     log_file_only("INFO", "Outgoing: %zu files", summary.outgoing.files);
     for (i = 0; i < list->count; i++) {
         const Item *item = &list->items[i];
@@ -198,16 +204,17 @@ static int finish_run(const ItemList *list, const Config *config, time_t started
     if (terminate_requested) {
         log_message("WARNING", "Termination requested; writing partial report");
     }
-    log_file_only("INFO", "Result incoming=%lld outgoing=%lld converted=%zu kept=%zu copied=%zu skipped=%zu missing=%zu",
+    log_file_only("INFO", "Result incoming=%lld outgoing=%lld converted=%zu kept=%zu copied=%zu skipped=%zu failed=%zu unfinished=%zu",
                   (long long)summary.incoming.bytes, (long long)summary.outgoing.bytes,
-                  summary.converted, summary.kept, summary.copied, summary.skipped.files, summary.missing.files);
-    result = write_report(log_dir, list, &summary, report_path, sizeof(report_path));
+                  summary.converted, summary.kept, summary.copied, summary.skipped.files,
+                  summary.failed.files, summary.unfinished.files);
+    result = write_report(log_dir, list, &summary, &run, engine, report_path, sizeof(report_path));
     /* Errors first, so that the summary is what stays in view. */
     if (failures > 0) {
         log_message("ERROR", "%zu file(s) failed; see the log for details", failures);
     }
     run.report_path = report_path;
-    print_summary(list, config, &summary, &run);
+    print_summary(list, &summary, &run);
     return result;
 }
 
@@ -514,7 +521,7 @@ int main(int argc, char **argv)
     if (unlink_sources && source_root != NULL) {
         remove_empty_source_directories(source_root);
     }
-    if (finish_run(&list, &config, started_at, unlink_sources, failures, log_dir, log_path) != 0 &&
+    if (finish_run(&list, &engine, started_at, unlink_sources, failures, log_dir, log_path) != 0 &&
         failures == 0) {
         failures = 1; /* no report: the exit status tells */
     }

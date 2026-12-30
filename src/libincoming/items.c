@@ -159,6 +159,17 @@ void mark_outgoing(Item *item, const char *output_path, off_t size)
 }
 
 /*
+ * Remember the first error since forget_error() as the item's. Errors after a
+ * request to stop come from stopping, so the file is unfinished, not failed.
+ */
+void keep_problem(Item *item)
+{
+    if (!terminate_requested && item->problem == NULL && first_error()[0] != '\0') {
+        set_string(&item->problem, first_error());
+    }
+}
+
+/*
  * Put the source itself at output_path, a MAX_PATH_LEN buffer with a path from
  * reserve_output_path(): moved when it is to go anyway, else copied.
  */
@@ -205,7 +216,7 @@ void free_items(ItemList *list)
     for (i = 0; i < list->count; i++) {
         free(list->items[i].src_dir); free(list->items[i].dst_dir); free(list->items[i].name);
         free(list->items[i].extension); free(list->items[i].src_path); free(list->items[i].dst_path);
-        free(list->items[i].change);
+        free(list->items[i].change); free(list->items[i].problem);
     }
     free(list->items);
     memset(list, 0, sizeof(*list));
@@ -224,6 +235,7 @@ static size_t remove_items_under(ItemList *list, const char *directory, size_t i
         if (strncmp(item->src_path, directory, length) == 0 && item->src_path[length] == '/') {
             free(item->src_dir); free(item->dst_dir); free(item->name);
             free(item->extension); free(item->src_path); free(item->dst_path);
+            free(item->change); free(item->problem);
             if (read_index < index) removed_before++;
             continue;
         }
@@ -283,7 +295,9 @@ void build_item_list(const Config *config, const char *source_parent,
                         list->items[i].src_path, MAX_ARCHIVE_DEPTH);
             continue;
         }
+        forget_error();
         if (extract_archive(&list->items[i], directory, sizeof(directory)) != 0) {
+            keep_problem(&list->items[i]);
             (*failures)++;
             continue;
         }
@@ -291,6 +305,7 @@ void build_item_list(const Config *config, const char *source_parent,
         if (path_join(nested_destination, sizeof(nested_destination), list->items[i].dst_dir,
                       base == NULL ? directory : base + 1) != 0) {
             log_message("ERROR", "Destination path is too long for '%s'", directory);
+            keep_problem(&list->items[i]);
             (*failures)++;
             continue;
         }

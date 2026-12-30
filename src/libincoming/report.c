@@ -5,6 +5,7 @@
 #include "files.h"
 #include "log.h"
 #include "paths.h"
+#include "version.h"
 
 int print_job_done(const struct timespec *started_at)
 {
@@ -283,84 +284,296 @@ static void prune_reports(const char *log_dir)
     path_stack_free(&reports);
 }
 
-/* Write the report into log_dir. Its path goes to report_path, or "" when it failed. */
-int write_report(const char *log_dir, const ItemList *list, const RunSummary *summary,
-                 char *report_path, size_t report_path_size)
+/* ---- the report ------------------------------------------------------------ */
+
+/* The parts of the report that list files, in their order. */
+typedef enum { PART_VIDEOS, PART_IMAGES, PART_COPIED, PART_DUMMIES, PART_EXTRACTED, PART_SKIPPED,
+               PART_UNFINISHED, PART_NONE } ReportPart;
+
+typedef struct {
+    FILE *out;
+    const RunInfo *run;
+    char source_root[MAX_PATH_LEN]; /* a single file: the folder it is in */
+} Report;
+
+static ReportPart report_part(const Item *item, const RunInfo *run)
 {
-    char timestamp[32];
-    char generated_at[32];
-    FILE *report;
-    double total_seconds = 0.0;
-    size_t outgoing_count = 0;
+    switch (item_result(item, run)) {
+    case RESULT_WRITTEN:
+        if (item->output == OUTPUT_COPIED) return PART_COPIED;
+        return item->kind == KIND_VIDEO ? PART_VIDEOS : item->kind == KIND_IMAGE ? PART_IMAGES : PART_COPIED;
+    case RESULT_DUMMY: return PART_DUMMIES;
+    case RESULT_EXTRACTED: return PART_EXTRACTED;
+    case RESULT_SKIPPED: return PART_SKIPPED;
+    case RESULT_UNFINISHED: return PART_UNFINISHED;
+    case RESULT_FAILED: break;
+    }
+    return PART_NONE; /* a problem, listed first */
+}
+
+/* File names may hold line breaks and escape codes; none of them may shape the report. */
+static void put_text(FILE *out, const char *text)
+{
+    for (; *text != '\0'; text++) {
+        unsigned char c = (unsigned char)*text;
+        fputc(c < 0x20 || c == 0x7f ? '?' : c, out);
+    }
+}
+
+/* The part of path below root, or all of it when it is elsewhere. */
+static const char *path_below(const char *path, const char *root)
+{
+    size_t length = strlen(root);
+
+    if (length > 0 && root[length - 1] == '/') length--;
+    return strncmp(path, root, length) == 0 && path[length] == '/' ? path + length + 1 : path;
+}
+
+static void put_heading(FILE *out, const char *text, char line)
+{
     size_t i;
 
-    format_current_timestamp(generated_at, sizeof(generated_at));
-    {
-        time_t now = time(NULL);
-        struct tm tm_now;
-        localtime_r(&now, &tm_now);
-        strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S", &tm_now);
+    fprintf(out, "%s\n", text);
+    for (i = 0; i < strlen(text); i++) fputc(line, out);
+    fputc('\n', out);
+}
+
+static void put_field(FILE *out, const char *label, const char *value)
+{
+    fprintf(out, "%-12s ", label);
+    put_text(out, value);
+    fputc('\n', out);
+}
+
+/* When, from where, to where and with which settings. */
+static void write_run(const Report *report, const RunSummary *summary, const ItemList *list, const VideoEngine *engine)
+{
+    const RunInfo *run = report->run;
+    const Config *config = run->config;
+    FILE *out = report->out;
+    char text[MAX_PATH_LEN + DESCRIPTION_SIZE];
+    size_t kinds[4] = {0, 0, 0, 0};
+    size_t problems = 0;
+    struct tm when;
+    size_t i;
+
+    for (i = 0; i < list->count; i++) {
+        kinds[list->items[i].kind]++;
+        if (list->items[i].problem != NULL || item_result(&list->items[i], run) == RESULT_FAILED) problems++;
     }
-    {
-        /* Two runs in the same second get report_<time>_2.txt and so on. */
-        int attempt;
-        int fd = -1;
-        for (attempt = 1; attempt <= 100 && fd < 0; attempt++) {
-            int written = attempt == 1 ?
-                snprintf(report_path, report_path_size, "%s/report_%s.txt", log_dir, timestamp) :
-                snprintf(report_path, report_path_size, "%s/report_%s_%d.txt", log_dir,
-                         timestamp, attempt);
-            if (written < 0 || (size_t)written >= report_path_size) {
-                log_message("ERROR", "Report path is too long");
-                report_path[0] = '\0';
-                return -1;
-            }
-            fd = open(report_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-            if (fd < 0 && errno != EEXIST) break;
+    put_heading(out, "incoming report", '=');
+    if (summary->failed.files > 0) {
+        snprintf(text, sizeof(text), "%s, %zu %s failed", run->interrupted ? "interrupted" : "completed",
+                 summary->failed.files, summary->failed.files == 1 ? "file" : "files");
+    } else {
+        snprintf(text, sizeof(text), "%s%s", run->interrupted ? "interrupted" : "completed",
+                 problems > 0 ? ", with problems" : "");
+    }
+    put_field(out, "Status", text);
+    localtime_r(&run->started_at, &when);
+    strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S %z", &when);
+    put_field(out, "Started", text);
+    localtime_r(&run->completed_at, &when);
+    strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S %z", &when);
+    put_field(out, "Finished", text);
+    format_duration(difftime(run->completed_at, run->started_at), text, sizeof(text));
+    put_field(out, "Duration", text);
+    fputc('\n', out);
+    put_field(out, "Source", config->src_dir);
+    put_field(out, "Destination", config->dst_dir);
+    if (run->unlink_sources) put_field(out, "Options", "--unlink (sources are removed once their output is checked)");
+    put_field(out, "Preset", config->default_preset);
+    if (kinds[KIND_IMAGE] > 0 && config->image_enabled) {
+        describe_image_target(config->output_image_ext, config->output_quality, text, sizeof(text));
+        put_field(out, "Images", text);
+    }
+    if (kinds[KIND_VIDEO] > 0 && config->video_enabled) {
+        char encoding[DESCRIPTION_SIZE] = "";
+        if (engine->has_settings) describe_encoding(&engine->settings, encoding, sizeof(encoding));
+        snprintf(text, sizeof(text), "%s%s%s | %s", encoding, encoding[0] != '\0' ? " | " : "",
+                 video_engine_name(engine), engine->settings_source);
+        put_field(out, "Videos", text);
+    }
+    put_field(out, "Log", run->log_path);
+    put_field(out, "Version", INCOMING_VERSION);
+}
+
+static void write_problems(const Report *report, const Item *const *items, size_t count)
+{
+    char heading[64];
+    size_t problems = 0;
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        if (items[i]->problem != NULL || item_result(items[i], report->run) == RESULT_FAILED) problems++;
+    }
+    if (problems == 0) return;
+    snprintf(heading, sizeof(heading), "Problems | %zu %s", problems, problems == 1 ? "file" : "files");
+    fputc('\n', report->out);
+    put_heading(report->out, heading, '-');
+    for (i = 0; i < count; i++) {
+        const Item *item = items[i];
+        ItemResult result = item_result(item, report->run);
+
+        if (item->problem == NULL && result != RESULT_FAILED) continue;
+        fputs("  ", report->out);
+        put_text(report->out, path_below(item->src_path, report->source_root));
+        fprintf(report->out, "\n    %s: ", result == RESULT_FAILED ? "failed" :
+                item->kind == KIND_ARCHIVE && result == RESULT_WRITTEN ? "copied, not extracted" :
+                result == RESULT_WRITTEN && item->state != STATE_DELETED ? "output written, source kept" : "problem");
+        put_text(report->out, item->problem != NULL ? item->problem : "see the log");
+        fputc('\n', report->out);
+    }
+}
+
+/* One file: what it was and became, then how, for files that were converted. */
+static void write_file(const Report *report, const Item *item, ReportPart part)
+{
+    const char *source = path_below(item->src_path, report->source_root);
+    const char *output = path_below(item->dst_path, report->run->config->dst_dir);
+    char text[64];
+
+    fputs("  ", report->out);
+    put_text(report->out, source);
+    if (part <= PART_DUMMIES && strcmp(source, output) != 0) {
+        fputs(" -> ", report->out);
+        put_text(report->out, output);
+    }
+    if (part > PART_IMAGES) {
+        format_size(item->incoming_size, text, sizeof(text));
+        fprintf(report->out, " | %s\n", text);
+        return;
+    }
+    fputs("\n    ", report->out);
+    if (item->change != NULL) {
+        put_text(report->out, item->change);
+    } else {
+        describe_size_change(item->incoming_size, item->outgoing_size, text, sizeof(text));
+        fputs(text, report->out);
+    }
+    format_duration(item->processing_seconds, text, sizeof(text));
+    fprintf(report->out, " | %s\n", text);
+}
+
+static void write_part(const Report *report, const Item *const *items, size_t count, ReportPart part)
+{
+    static const char *const titles[] = {"Videos", "Images", "Copied as they are", "Dummy files",
+                                         "Extracted archives", "Skipped", "Unfinished"};
+    char heading[256];
+    char sizes[96];
+    FileTotal incoming = {0, 0};
+    off_t outgoing = 0;
+    double seconds = 0;
+    size_t used;
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        if (report_part(items[i], report->run) != part) continue;
+        incoming.files++;
+        incoming.bytes += items[i]->incoming_size;
+        outgoing += items[i]->outgoing_size;
+        seconds += items[i]->processing_seconds;
+    }
+    if (incoming.files == 0) return;
+    if (part <= PART_IMAGES) describe_size_change(incoming.bytes, outgoing, sizes, sizeof(sizes));
+    else format_size(incoming.bytes, sizes, sizeof(sizes));
+    snprintf(heading, sizeof(heading), "%s | %zu %s | %s", titles[part], incoming.files,
+             incoming.files == 1 ? "file" : "files", sizes);
+    used = strlen(heading);
+    if (part <= PART_IMAGES) {
+        char duration[48];
+        format_duration(seconds, duration, sizeof(duration));
+        snprintf(heading + used, sizeof(heading) - used, " | %s of processing", duration);
+    } else if (part == PART_SKIPPED) {
+        snprintf(heading + used, sizeof(heading) - used, " | %s", skipped_reason(report->run->config));
+    }
+    fputc('\n', report->out);
+    put_heading(report->out, heading, '-');
+    for (i = 0; i < count; i++) {
+        if (report_part(items[i], report->run) == part) write_file(report, items[i], part);
+    }
+}
+
+static int compare_sources(const void *left, const void *right)
+{
+    return strcmp((*(const Item *const *)left)->src_path, (*(const Item *const *)right)->src_path);
+}
+
+/* Create "report_<time>.txt" in log_dir; a run that ends in the same second gets "_2" and so on. */
+static FILE *create_report(const char *log_dir, time_t completed_at, char *path, size_t path_size)
+{
+    char timestamp[32];
+    struct tm when;
+    int attempt;
+    int fd = -1;
+    FILE *file;
+
+    localtime_r(&completed_at, &when);
+    strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S", &when);
+    for (attempt = 1; attempt <= 100 && fd < 0; attempt++) {
+        int written = attempt == 1 ?
+            snprintf(path, path_size, "%s/report_%s.txt", log_dir, timestamp) :
+            snprintf(path, path_size, "%s/report_%s_%d.txt", log_dir, timestamp, attempt);
+        if (written < 0 || (size_t)written >= path_size) {
+            log_message("ERROR", "Report path is too long");
+            return NULL;
         }
-        report = fd < 0 ? NULL : fdopen(fd, "w");
-        if (report == NULL && fd >= 0) close(fd);
+        fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd < 0 && errno != EEXIST) break;
     }
-    if (report == NULL) {
-        log_message("ERROR", "Unable to write report '%s': %s", report_path, strerror(errno));
+    file = fd < 0 ? NULL : fdopen(fd, "w");
+    if (file == NULL) {
+        log_message("ERROR", "Unable to write report '%s': %s", path, strerror(errno));
+        if (fd >= 0) close(fd);
+    }
+    return file;
+}
+
+/*
+ * Write the report into log_dir: the run and its totals first, then problems,
+ * then every file. Its path goes to report_path, or "" when it failed.
+ */
+int write_report(const char *log_dir, const ItemList *list, const RunSummary *summary, const RunInfo *run,
+                 const VideoEngine *engine, char *report_path, size_t report_path_size)
+{
+    Report report = {NULL, run, ""};
+    const Item **items = malloc((list->count + 1) * sizeof(*items));
+    struct stat source;
+    int part;
+    int failed;
+    size_t i;
+
+    if (items == NULL) {
+        perror("malloc");
+        exit(EXIT_FAILURE);
+    }
+    report.out = create_report(log_dir, run->completed_at, report_path, report_path_size);
+    if (report.out == NULL) {
+        free(items);
         report_path[0] = '\0';
         return -1;
     }
-    fprintf(report, "Incoming report\n");
-    fprintf(report, "Generated at: %s\n", generated_at);
-    fprintf(report, "Incoming size: %lld bytes\n", (long long)summary->incoming.bytes);
-    fprintf(report, "Outgoing size: %lld bytes\n", (long long)summary->outgoing.bytes);
-    fprintf(report, "\nOutgoing files\n");
-    fprintf(report, "===============\n");
-    for (i = 0; i < list->count; i++) {
-        const Item *item = &list->items[i];
-        const char *incoming_extension;
-        const char *outgoing_extension;
-
-        if (!item->outgoing_completed) continue;
-        incoming_extension = item->extension[0] == '\0' ? "(none)" : item->extension;
-        outgoing_extension = extension_of(item->dst_path);
-        if (*outgoing_extension == '\0') outgoing_extension = "(none)";
-        fprintf(report, "Incoming: %s\n", item->src_path);
-        fprintf(report, "Outgoing: %s\n", item->dst_path);
-        fprintf(report, "Format: %s -> %s\n", incoming_extension, outgoing_extension);
-        fprintf(report, "Size: %lld -> %lld bytes\n",
-                (long long)item->incoming_size, (long long)item->outgoing_size);
-        if (item->change != NULL) {
-            fprintf(report, "%s: %s\n", item->kind == KIND_IMAGE ? "Image" : "Video", item->change);
-        }
-        fprintf(report, "Processing time: %.3f seconds\n\n", item->processing_seconds);
-        total_seconds += item->processing_seconds;
-        outgoing_count++;
+    for (i = 0; i < list->count; i++) items[i] = &list->items[i];
+    qsort(items, list->count, sizeof(*items), compare_sources);
+    snprintf(report.source_root, sizeof(report.source_root), "%s", run->config->src_dir);
+    if (stat(run->config->src_dir, &source) != 0 || !S_ISDIR(source.st_mode)) {
+        char *slash = strrchr(report.source_root, '/');
+        if (slash != NULL) *slash = '\0';
     }
-    fprintf(report, "Summary\n");
-    fprintf(report, "=======\n");
-    fprintf(report, "Outgoing file count: %zu\n", outgoing_count);
-    fprintf(report, "Total processing time: %.3f seconds\n", total_seconds);
-    fprintf(report, "Average processing time: %.3f seconds\n",
-            outgoing_count == 0 ? 0.0 : total_seconds / (double)outgoing_count);
-    if (fclose(report) != 0) {
+
+    write_run(&report, summary, list, engine);
+    fputc('\n', report.out);
+    put_heading(report.out, "Summary", '-');
+    write_totals(report.out, summary, run, NULL);
+    write_problems(&report, items, list->count);
+    for (part = 0; part < PART_NONE; part++) write_part(&report, items, list->count, (ReportPart)part);
+    free(items);
+
+    /* A full disk may show only now; half a report would pass for a whole one. */
+    failed = ferror(report.out);
+    if (fclose(report.out) != 0 || failed) {
         log_message("ERROR", "Unable to finish report '%s': %s", report_path, strerror(errno));
+        unlink(report_path);
         report_path[0] = '\0';
         return -1;
     }

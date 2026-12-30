@@ -35,9 +35,10 @@ configured source directory itself is preserved.
 
 At the end of each run, a report is written to
 `~/.config/log/report_YYYYMMDD_HHMMSS.txt` by default. When
-`custom_log_file_path` is set, the report is written to that directory. The report lists each
-successfully outgoing file's input/output format, input/output size, processing
-time, total processing time, and average processing time.
+`custom_log_file_path` is set, the report is written to that directory. The report has
+the settings and totals of the run, the files that had problems with their
+reasons, and each file with its change in format and size and its processing
+time.
 
 If the process receives `SIGTERM` or `SIGINT`, it stops after the active
 external conversion is terminated and reaped, writes a partial report for the

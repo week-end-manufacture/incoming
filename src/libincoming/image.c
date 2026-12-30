@@ -472,10 +472,16 @@ int decide_image_jobs(const Config *config, size_t image_count, char *reason, si
     return jobs;
 }
 
+/* What a worker passes back; far smaller than a pipe holds, so writing it never waits. */
+typedef struct {
+    ImageSizes sizes;
+    char error[ERROR_TEXT_SIZE]; /* why it failed, or "" */
+} WorkerAnswer;
+
 typedef struct {
     Item *item;
     pid_t pid;
-    int sizes_fd; /* the worker writes an ImageSizes here; -1: none */
+    int answer_fd; /* the worker writes a WorkerAnswer here; -1: none */
     char output_path[MAX_PATH_LEN];
     char temporary_path[MAX_PATH_LEN];
     struct timespec started_at;
@@ -485,7 +491,7 @@ typedef struct {
  * Convert every image in list with up to `jobs` worker processes. The main
  * process picks the output names (so two images never get the same one) and
  * moves each result into place; a worker only runs the converters into its
- * temporary file and passes back the image sizes. Returns the number of
+ * temporary file and passes back the image sizes or its error. Returns the number of
  * failed images.
  */
 size_t run_image_pool(ItemList *list, const Config *config, int jobs,
@@ -511,7 +517,7 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
             ImageJob *job = NULL;
             pid_t child;
             int prepared;
-            int sizes_pipe[2] = {-1, -1};
+            int answer_pipe[2] = {-1, -1};
 
             if (item->kind != KIND_IMAGE) continue;
             for (slot = 0; slot < jobs; slot++) {
@@ -522,19 +528,21 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
             }
             if (job == NULL) break;
             job->item = item;
+            forget_error();
             prepared = prepare_image(item, config, job->output_path, job->temporary_path);
             if (prepared != 0 || get_monotonic_time(&job->started_at) != 0) {
                 if (prepared < 0) failures++;
+                keep_problem(item);
                 done++;
                 print_progressbar(done, image_count);
                 continue;
             }
-            if (pipe(sizes_pipe) == 0) {
+            if (pipe(answer_pipe) == 0) {
                 /* A converter that outlives its worker must not keep the pipe open. */
-                fcntl(sizes_pipe[0], F_SETFD, FD_CLOEXEC);
-                fcntl(sizes_pipe[1], F_SETFD, FD_CLOEXEC);
+                fcntl(answer_pipe[0], F_SETFD, FD_CLOEXEC);
+                fcntl(answer_pipe[1], F_SETFD, FD_CLOEXEC);
             } else {
-                sizes_pipe[0] = sizes_pipe[1] = -1;
+                answer_pipe[0] = answer_pipe[1] = -1;
             }
             fflush(stdout);
             fflush(stderr);
@@ -543,29 +551,33 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
             if (child < 0) {
                 log_message("ERROR", "Unable to start an image worker for '%s': %s",
                             item->src_path, strerror(errno));
-                if (sizes_pipe[0] >= 0) {
-                    close(sizes_pipe[0]);
-                    close(sizes_pipe[1]);
+                if (answer_pipe[0] >= 0) {
+                    close(answer_pipe[0]);
+                    close(answer_pipe[1]);
                 }
+                keep_problem(item);
                 discard_image(job->temporary_path);
                 failures++;
                 done++;
                 continue;
             }
             if (child == 0) {
-                ImageSizes sizes;
+                WorkerAnswer answer;
+                int failed;
                 int i;
                 /* The worker's own converter is the only child it must stop on a signal. */
                 for (i = 0; i < MAX_VIDEO_JOBS; i++) active_video_children[i] = -1;
-                if (convert_image(item, config, job->temporary_path) != 0) _exit(1);
-                if (sizes_pipe[1] >= 0) {
-                    read_image_sizes(item, job->temporary_path, &sizes);
-                    if (write(sizes_pipe[1], &sizes, sizeof(sizes)) < 0) _exit(0); /* only shown */
+                memset(&answer, 0, sizeof(answer));
+                failed = convert_image(item, config, job->temporary_path) != 0;
+                if (answer_pipe[1] >= 0) {
+                    if (failed) snprintf(answer.error, sizeof(answer.error), "%s", first_error());
+                    else read_image_sizes(item, job->temporary_path, &answer.sizes);
+                    if (write(answer_pipe[1], &answer, sizeof(answer)) < 0) _exit(failed); /* only shown */
                 }
-                _exit(0);
+                _exit(failed);
             }
-            if (sizes_pipe[1] >= 0) close(sizes_pipe[1]);
-            job->sizes_fd = sizes_pipe[0];
+            if (answer_pipe[1] >= 0) close(answer_pipe[1]);
+            job->answer_fd = answer_pipe[0];
             job->pid = child;
             active_video_children[slot] = child;
             if (terminate_requested) kill(child, SIGTERM);
@@ -581,7 +593,7 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
         for (slot = 0; slot < jobs; slot++) {
             ImageJob *job = &pool[slot];
             struct timespec completed_at;
-            ImageSizes sizes = {0, 0, 0, 0};
+            WorkerAnswer answer;
             int result;
 
             if (job->pid != finished) continue;
@@ -589,16 +601,20 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
             active_video_children[slot] = -1;
             active--;
             result = WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
-            if (job->sizes_fd >= 0) {
+            memset(&answer, 0, sizeof(answer));
+            if (job->answer_fd >= 0) {
                 /* The worker is gone, so this never waits. */
-                if (read(job->sizes_fd, &sizes, sizeof(sizes)) != (ssize_t)sizeof(sizes)) {
-                    memset(&sizes, 0, sizeof(sizes));
+                if (read(job->answer_fd, &answer, sizeof(answer)) != (ssize_t)sizeof(answer)) {
+                    memset(&answer, 0, sizeof(answer));
                 }
-                close(job->sizes_fd);
+                close(job->answer_fd);
             }
-            if (finish_image(job->item, config, job->output_path, job->temporary_path, result, &sizes,
+            forget_error();
+            if (finish_image(job->item, config, job->output_path, job->temporary_path, result, &answer.sizes,
                              unlink_sources) != 0) {
                 failures++;
+                /* The worker met the cause; it is in the log already. */
+                if (answer.error[0] != '\0' && !terminate_requested) set_string(&job->item->problem, answer.error);
             }
             if (job->item->outgoing_completed && get_monotonic_time(&completed_at) == 0) {
                 job->item->processing_seconds = elapsed_seconds(&job->started_at, &completed_at);
@@ -606,6 +622,7 @@ size_t run_image_pool(ItemList *list, const Config *config, int jobs,
             done++;
             print_progressbar(done, image_count);
             if (unlink_source_if_requested(job->item, unlink_sources) != 0) failures++;
+            keep_problem(job->item);
             break;
         }
     }

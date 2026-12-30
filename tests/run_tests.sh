@@ -1035,7 +1035,7 @@ for engine in handbrake ffmpeg; do
         'shows "H.264 -> H.265 10-bit | 1920x1080 -> 1280x720 | 30 -> 24 fps | 2.0 -> 2.0 Mbps | 2.38 MB -> 2.38 MB (0%)"'
 done
 check "all three in the log" 'log_has "Video ASIS .*c.mov.: H.264" && log_has "Video TOBE .*c.mov.: H.264" && log_has "Video result .*c.mp4.: H.264 -> H.265"'
-check "result in the report" 'grep -q "^Video: H.264 -> H.265 10-bit | 1920x1080 -> 1280x720 " "$HOME"/.config/log/report_*.txt'
+check "result in the report" 'grep -q "^    H.264 -> H.265 10-bit | 1920x1080 -> 1280x720 " "$HOME"/.config/log/report_*.txt'
 unset FFPROBE_JSON_OUT
 # A converter whose output has a size of its own.
 cat > "$T/bin/HandBrakeCLI" <<'EOF'
@@ -1119,7 +1119,7 @@ for jobs in 1 4; do
         '[ "$(grep -A6 -x "  Larger than the source: 7 files" "$WORK/stdout" | sed "s/ |.*//; s/^ *//" | tr "\n" " ")" = "Larger than the source: 7 files grow7.png grow6.png grow5.png grow4.png grow3.png and 2 more, see the report " ]'
     check "$jobs at once: sizes of one that grew" 'shows "  grow7.png | 700.00 B -> 1.37 KB (+100%)"'
 done
-check "every image in the report" '[ "$(grep -h "^Image: " "$HOME"/.config/log/report_*.txt | wc -l | tr -d " ")" -eq 22 ] && grep -qxF "Image: PNG -> JPEG | 4032x3024 | 1000.00 B -> 500.00 B (-50%)" "$HOME"/.config/log/report_*.txt'
+check "every image in the report" '[ "$(grep -h "^    [A-Z]* -> JPEG | " "$HOME"/.config/log/report_*.txt | wc -l | tr -d " ")" -eq 22 ] && grep -qE "^    PNG -> JPEG \| 4032x3024 \| 1000.00 B -> 500.00 B \(-50%\) \| <?[0-9.]+s$" "$HOME"/.config/log/report_*.txt'
 check "every image in the log" 'log_has "Image result .*/shrink.jpg.: PNG -> JPEG | 4032x3024 | "'
 mkdir -p "$T/two"; sized "$T/two/x.jpg" 1000; sized "$T/two/y.jpg" 1000
 run -i "$T/two" -o "$T/twoout"
@@ -1135,7 +1135,7 @@ check "several pages: first of the source, last of the result" 'shows "TIFF -> J
 for answer in fail '10 20\n' 'what\never\n' '0 0\n0 0\n'; do
     (IDENTIFY_OUT=$answer; export IDENTIFY_OUT; run -J 4 -i "$T/two" -o "$T/unknown"); status=$?
     check "sizes unknown ($answer): converted all the same" \
-        '[ $status -eq 0 ] && grep -q "^Image: JPEG -> JPEG | 1000.00 B -> 1000.00 B (0%)$" "$(ls -t "$HOME"/.config/log/report_*.txt | head -1)"'
+        '[ $status -eq 0 ] && grep -q "^    JPEG -> JPEG | 1000.00 B -> 1000.00 B (0%) | [<0-9.]*s$" "$(ls -t "$HOME"/.config/log/report_*.txt | head -1)"'
     rm "$HOME"/.config/log/report_*.txt
 done
 mkdir -p "$T/im6"
@@ -1172,7 +1172,7 @@ for jobs in 1 4; do
         '[ "$(wc -c < "$T/out$jobs/sub/shrink.jpg")" -eq 500 ] && [ "$(wc -c < "$T/out$jobs/grow3.jpg")" -eq 2000 ]'
     check "$jobs at once: said in the summary" 'shows "Original kept, as converting made it larger: 2 files" && shows "Larger than the source: 1 file"'
 done
-check "report" 'grep -qxF "Image: JPEG | 4032x3024 | 1000.00 B | original kept, converted it would be 1.95 KB" "$HOME"/.config/log/report_*.txt'
+check "report" 'grep -q "^    JPEG | 4032x3024 | 1000.00 B | original kept, converted it would be 1.95 KB | " "$HOME"/.config/log/report_*.txt'
 cp -R "$T/in" "$T/moved"; run -u -i "$T/moved" -o "$T/outu"; status=$?
 check "--unlink: source gone, original in the output" '[ $status -eq 0 ] && [ ! -e "$T/moved/grow1.jpg" ] && cmp -s "$T/in/grow1.jpg" "$T/outu/grow1.jpg"'
 PRESET="$HOME/.config/incoming/preset/preset.json"; cp "$PRESET" "$T/preset"
@@ -1477,7 +1477,7 @@ check "report, from the home directory" \
 check "nothing after it, and nothing twice" \
     '[ "$(tail -1 "$WORK/stdout" | cut -c1-8)" = "  report" ] && ! grep -q "END OF PROGRAM\|=RESULT" "$WORK/stdout" && ! grep -q "Report written\|Result incoming" "$WORK/stderr"'
 check "no lines without a reason" '! line "(failed|skipped|sources|log|unfinished) .*"'
-check "same in the log" 'log_has "Result incoming=9216 outgoing=6144 converted=3 kept=1 copied=1 skipped=0 missing=0" && log_has "Report written: $HOME"'
+check "same in the log" 'log_has "Result incoming=9216 outgoing=6144 converted=3 kept=1 copied=1 skipped=0 failed=0 unfinished=0" && log_has "Report written: $HOME"'
 mkdir -p "$T/grown"; sized "$T/grown/grow.png" 1024
 run -i "$T/grown" -o "$T/grownout"
 check "one file, larger than before" 'line "outgoing   2\.00 KB   1 file  \(1 converted\)" && line "added      1\.00 KB   \+100%"'
@@ -1488,7 +1488,7 @@ mkdir -p "$T/bad"; for n in 1 2 3 4 5 6 7; do sized "$T/bad/broken$n.jpg" 1024; 
 run -i "$T/bad" -o "$T/badout"; status=$?
 check "failed files are no saving" '[ $status -eq 1 ] && line "saved      1\.00 KB   -50%" && line "failed     7\.00 KB   7 files"'
 check "five named, the others counted" \
-    '[ "$(grep -c "^             broken[1-7]\.jpg$" "$WORK/stdout")" -eq 5 ] && line "           and 2 more, see the log"'
+    '[ "$(grep -c "^             broken[1-7]\.jpg$" "$WORK/stdout")" -eq 5 ] && line "           and 2 more, see the report"'
 check "where the log is" 'line "log        ~/\.config/log/incoming\.log"'
 cp -R "$T/in" "$T/moved"; sized "$T/moved/broken.jpg" 1024
 run -u -i "$T/moved" -o "$T/movedout"
@@ -1511,6 +1511,54 @@ if [ "$(id -u)" -ne 0 ]; then
     chmod 700 "$HOME/.config/log"
     check "no report: summary without it, status 1" '[ $status -eq 1 ] && line "incoming .*" && ! line "report .*"'
 fi
+
+echo "the report: the run first, then problems, then every file"
+new_home report
+T="$WORK/report"; mkdir -p "$T/in/b" "$T/pack"
+report() { cat "$(ls -t "$HOME"/.config/log/report_*.txt | head -1)"; }
+reports() { report | grep -qxE -- "$1"; } # LINE, a regular expression, is a whole line of the newest report
+sized "$T/in/b/shrink.png" 2048; sized "$T/in/a.jpg" 1024; sized "$T/in/v.mov" 1024; sized "$T/in/note.txt" 1024
+sized "$T/in/broken.png" 1024; echo x > "$T/in/bad.zip"
+sized "$T/pack/in.txt" 1024; (cd "$T/pack" && zip -q "$T/in/ok.zip" in.txt)
+for jobs in 1 4; do
+    run -J $jobs -i "$T/in/" -o "$T/out$jobs"; status=$?
+    check "$jobs at once: the run" \
+        '[ $status -eq 1 ] && [ "$(report | head -1)" = "incoming report" ] && reports "Status       completed, 1 file failed" && reports "Started      $day $clock [+-][0-9]{4}" && reports "Source       $T/in" && reports "Destination  $T/out$jobs" && reports "Images       JPEG \| quality 85" && reports "Log          $HOME/.config/log/incoming.log"'
+    check "$jobs at once: totals like on the screen" \
+        '[ "$(report | sed -n "/^  incoming /,/^  saved /p")" = "$(sed -n "/^  incoming /,/^  saved /p" "$WORK/stdout")" ] && reports "  failed .* 1 file"'
+    check "$jobs at once: problems with their reasons" \
+        'reports "Problems \| 2 files" && reports "    failed: Image conversion failed for .*/broken.png." && reports "    copied, not extracted: .*/bad.zip.*"'
+    check "$jobs at once: files by kind, with paths below the folders" \
+        'reports "Videos \| 1 file \| .* of processing" && reports "  v.mov -> v.mp4" && reports "Images \| 2 files \| 3.00 KB -> 2.00 KB \(-33%\) \| .*" && reports "  b/shrink.png -> b/shrink.jpg" && reports "  a.jpg" && reports "Copied as they are \| 3 files \| .*" && reports "  note.txt \| 1.00 KB" && reports "  ok_zip/in.txt \| 1.00 KB" && reports "Extracted archives \| 1 file \| .*"'
+    rm -r "$T/in/ok_zip"
+done
+check "in order" '[ "$(report | grep -E "^  (a.jpg|b/shrink.png|bad.zip \||note.txt|ok_zip)" | cut -c3-5 | tr "\n" " ")" = "a.j b/s bad not ok_ " ]'
+run -i "$T/in/a.jpg" -o "$T/single"
+check "a single file" 'reports "Status       completed" && reports "  a.jpg" && ! reports "Problems.*"'
+mkdir -p "$T/names"; sized "$T/names/$(printf 'x\nProblems\033[31m').txt" 10
+run -i "$T/names" -o "$T/namesout"
+check "a line break in a name stays in its line" 'reports "  x\?Problems\?\[31m.txt \| 10.00 B"'
+run --dummy -i "$T/in" -o "$T/dummyout"
+check "--dummy" 'reports "Dummy files \| 7 files \| .*"'
+sed 's/"image_process_toggle":true/"image_process_toggle":false/' "$HOME/.config/incoming/preset/preset.json" > "$HOME/.config/incoming/preset/off.json"
+run -p off -i "$T/in" -o "$T/offout"
+check "skipped files and why" 'reports "Skipped \| 3 files \| .* \| image processing is off" && reports "  a.jpg \| 1.00 KB" && ! reports "Images .*"'
+mkdir -p "$T/stop"; sized "$T/stop/a.mp4" 1024; sized "$T/stop/broken.jpg" 1024
+HB_SLEEP=3 "$BIN" -i "$T/stop" -o "$T/stopout" </dev/null >"$WORK/stdout" 2>"$WORK/stderr" &
+pid=$!; sleep 1; kill -TERM $pid; wait $pid
+check "interrupted: failed before and unfinished are told apart" \
+    'reports "Status       interrupted, 1 file failed" && reports "Unfinished \| 1 file \| 1.00 KB" && reports "Problems \| 1 file" && line "failed     1\.00 KB   1 file" && line "unfinished 1\.00 KB   1 file"'
+cp -R "$T/in" "$T/kept"; rm "$T/kept/broken.png" "$T/kept/bad.zip"
+cat > "$T/ffprobe" <<'EOS'
+#!/bin/sh
+for last; do :; done
+case "$*" in *format=duration*) case "$last" in *.mov) echo 100 ;; *) echo 50 ;; esac; exit ;; esac
+exit 1
+EOS
+chmod +x "$T/ffprobe"; mkdir "$T/probe"; mv "$T/ffprobe" "$T/probe/"
+(PATH="$T/probe:$PATH"; export PATH; run -u -i "$T/kept" -o "$T/keptout")
+check "--unlink: why a source was kept" \
+    'reports "Options      --unlink .*" && reports "Status       completed, with problems" && reports "    output written, source kept: Output .* lasts 50.0 s but its source lasts 100.0 s" && reports "  sources    4 removed · 1 kept"'
 
 echo "the log rotates and old reports are pruned"
 new_home logs

@@ -656,6 +656,7 @@ static int complete_video_job(VideoJob *job, int result,
     char processing_time[32];
 
     clear_status_line();
+    forget_error();
     if (result != 0 && terminate_requested) {
         log_message("WARNING", "Stopped while converting '%s'", job->item->src_path);
     } else if (result != 0) {
@@ -672,6 +673,7 @@ static int complete_video_job(VideoJob *job, int result,
         job->item->processing_seconds = elapsed_seconds(&job->started_at, &completed_at);
     }
     if (unlink_source_if_requested(job->item, unlink_sources) != 0) result = -1;
+    keep_problem(job->item);
     return result;
 }
 
@@ -724,9 +726,11 @@ size_t run_video_pool(ItemList *list, const VideoEngine *engine, int jobs,
             job->item = item;
             job->number = ++started;
             job->messages = 0;
+            forget_error();
             prepared = prepare_video(job, engine);
             if (prepared != 0) {
                 if (prepared < 0) failures++;
+                keep_problem(item);
                 continue;
             }
             clear_status_line();
@@ -739,6 +743,7 @@ size_t run_video_pool(ItemList *list, const VideoEngine *engine, int jobs,
             if (prepared == 0) print_video_plan(job);
             if (prepared != 0 || start_video_job(job, (size_t)slot) != 0) {
                 if (finish_video(job, -1, unlink_sources) != 0) failures++;
+                keep_problem(item);
                 job->pid = -1;
                 continue;
             }

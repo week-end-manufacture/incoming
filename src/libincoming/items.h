@@ -14,6 +14,7 @@ void build_item_list(const Config *config, const char *source_parent,
                      ItemList *list, size_t *failures);
 int copy_item(Item *item, int unlink_sources);
 int use_original(Item *item, char *output_path, int unlink_sources);
+void keep_problem(Item *item);
 void mark_outgoing(Item *item, const char *output_path, off_t size);
 int unlink_source_if_requested(Item *item, int unlink_sources);
 
